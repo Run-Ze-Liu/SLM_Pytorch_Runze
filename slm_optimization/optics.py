@@ -190,7 +190,7 @@ def _curvature_phase(config):
     y = np.arange(rows)-rows/2
     x = np.arange(cols)-cols/2
     cy, cx = config.curvature_factors
-    return config.curvature*np.pi*(cy/rows*y[:, None]**2 + cx/cols*x[None, :]**2)
+    return config.curvature*np.pi*(cy/rows**2 * y[:, None]**2 + cx/cols**2 * x[None, :]**2)
 
 
 def build_problem(config: RunConfig, *, corrections=None) -> OpticalProblem:
