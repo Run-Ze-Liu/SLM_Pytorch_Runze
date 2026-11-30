@@ -4,14 +4,20 @@ SLM phase optimization and a desktop GUI for simulation, measurement, and calibr
 
 ## Install on Windows
 
-Use 64-bit Python 3.12 or newer. From this directory in PowerShell:
+Use 64-bit Python 3.11 on Windows. From this directory in PowerShell:
 
 ```powershell
-py -3.12 -m venv .venv
-& .\.venv\Scripts\python.exe -m pip install -e ".[gui,hardware-display]"
+py -3.11 -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install --extra-index-url https://download.pytorch.org/whl/cu130 -e ".[gui,hardware-display]"
 ```
 
-`requirements.txt` lists the same runtime dependencies if a plain requirements file is preferred. For a real FLIR camera, install the vendor Spinnaker SDK and its **matching** PySpin wheel into this environment separately. PySpin is not supplied by this repository. For a real SLM, select its display in **Device Settings**; the display resolution must match the optimization task's hardware shape. The vendor display DLL is optional.
+The package pins PyTorch 2.9.1 with CUDA 13.0 (`torch==2.9.1+cu130`). `requirements.txt` lists the same runtime dependencies if a plain requirements file is preferred; use the same `--extra-index-url` option when installing it. The PyTorch wheel supplies its CUDA runtime; a separate CUDA Toolkit is only needed for code that builds against CUDA. Check the installed build and GPU access with:
+
+```powershell
+& .\.venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+```
+
+For a real FLIR camera, install your Spinnaker 3.2 SDK and its **matching Python 3.11 (`cp311`) PySpin wheel** into this environment separately. PySpin is not supplied by this repository. For a real SLM, select its display in **Device Settings**. A 1024×1272 optimization frame is padded with eight zero columns on the right when sent to a 1024×1280 display; saved phase files remain 1024×1272. Other display sizes must match the optimization task's hardware shape. The vendor display DLL is optional.
 
 ## Start
 

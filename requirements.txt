@@ -1,7 +1,8 @@
-# Install with this project's Python environment: python -m pip install -r requirements.txt
+# Install with Python 3.11 and the PyTorch CUDA 13.0 wheel index:
+# python -m pip install --extra-index-url https://download.pytorch.org/whl/cu130 -r requirements.txt
 # Runtime dependencies for optimization, processing, GUI, and SLM display.
 numpy>=1.26
-torch>=2.6
+torch==2.9.1+cu130
 Pillow>=10
 scipy>=1.11
 scikit-image>=0.26
@@ -11,4 +12,4 @@ opencv-python>=4.8
 screeninfo>=0.8
 
 # Real FLIR cameras additionally require the vendor's Spinnaker SDK and its
-# matching spinnaker_python-*-cp312-cp312-win_amd64.whl, installed separately.
+# matching spinnaker_python-*-cp311-cp311-win_amd64.whl, installed separately.

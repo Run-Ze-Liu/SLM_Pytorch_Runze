@@ -8,6 +8,10 @@ from threading import get_ident
 import numpy as np
 
 
+SLM_ACTIVE_SHAPE = (1024, 1272)
+SLM_DISPLAY_SHAPE = (1024, 1280)
+
+
 @dataclass(frozen=True)
 class SLMConfig:
     """Display settings. Map the physical screen index to a DLL-native ID explicitly."""
@@ -57,14 +61,15 @@ def list_monitors() -> tuple[Monitor, ...]:
 
 
 def _monitor(index, shape):
-    """Resolve and verify the physical monitor matches the encoded frame resolution."""
+    """Resolve the display, allowing the SLM's eight unused rightmost columns."""
     if index is None:
         raise ValueError('Select a physical SLM monitor_index from list_monitors()')
     monitors = list_monitors()
     if index >= len(monitors):
         raise ValueError(f'Monitor index {index} not found; detected displays: {monitors}')
     monitor = monitors[index]
-    if (monitor.height, monitor.width) != shape:
+    actual = (monitor.height, monitor.width)
+    if actual != shape and not (shape == SLM_ACTIVE_SHAPE and actual == SLM_DISPLAY_SHAPE):
         raise ValueError(f'Monitor {index} resolution {(monitor.height, monitor.width)} does not match SLM {shape}')
     return monitor
 
@@ -210,8 +215,9 @@ class SLMController:
     simulated = False
 
     def __init__(self, shape: tuple[int, int], config: SLMConfig | None = None):
-        """Accept the hardware shape from the optical RunConfig."""
-        self.shape = _shape(shape)
+        """Expose the active optical pixels even when the display has eight extra columns."""
+        requested = _shape(shape)
+        self.shape = SLM_ACTIVE_SHAPE if requested == SLM_DISPLAY_SHAPE else requested
         self._config = config or SLMConfig()
         self._display = self._owner = self._control_dll = None
 
@@ -254,11 +260,18 @@ class SLMController:
                 raise
 
     def display(self, frame: np.ndarray) -> None:
-        """Display a hardware-sized encoded grayscale frame and return after the API accepts it."""
+        """Pad only the unused right columns before submitting an encoded frame."""
         self._check_thread()
         if not self.connected:
             raise RuntimeError('SLM display is disconnected')
-        self._display.display(_encoded_frame(frame, self.shape))
+        encoded = _encoded_frame(frame, self.shape)
+        if self.shape == SLM_ACTIVE_SHAPE:
+            monitor = self.monitor
+            if monitor is not None and (monitor.height, monitor.width) == SLM_DISPLAY_SHAPE:
+                padded = np.zeros(SLM_DISPLAY_SHAPE, dtype=np.uint8)
+                padded[:, :SLM_ACTIVE_SHAPE[1]] = encoded
+                encoded = padded
+        self._display.display(encoded)
 
     def close(self) -> None:
         """Close the display. On error retain the handle so the caller can retry."""

@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "slm-optimization-clean"
-version = "0.1.0"
+version = "0.2.1"
 description = "SLM phase optimization, measurement, calibration, and GUI"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.11,<3.12"
 dependencies = [
     "numpy>=1.26",
-    "torch>=2.6",
+    "torch==2.9.1+cu130",
     "Pillow>=10",
     "scipy>=1.11",
     "scikit-image>=0.26",
