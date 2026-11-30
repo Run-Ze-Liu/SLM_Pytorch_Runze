@@ -19,8 +19,8 @@ class CorrectionData:
     """Optional corrections with explicit planes and units; None disables a correction."""
     slm_phase: np.ndarray | None = None
     target_phase: np.ndarray | None = None
-    spot_amplitude: np.ndarray | None = None
-    spot_phase: np.ndarray | None = None
+    spot_amplitude: np.ndarray | None = None  # Per-beam factors; legacy per-lobe factors are accepted.
+    spot_phase: np.ndarray | None = None  # Per-beam radians; legacy TEM01 pairs use their first phase.
     beam_width: np.ndarray | None = None
     lut: np.ndarray | None = None
 
@@ -40,9 +40,8 @@ def validate_corrections(data: CorrectionData, config) -> None:
     """
     shapes = {'slm_phase': config.hardware_shape, 'target_phase': config.shape,
               'beam_width': (config.spot_count, 2)}
-    count = config.spot_count * (2 if config.mode == 'tem01' else 1)
-    for name in ('spot_amplitude', 'spot_phase'):
-        shapes[name] = (count,)
+    beam_shape = (config.spot_count,)
+    lobe_shape = (config.spot_count * config.lobes_per_beam,)
     for item in fields(data):
         value = getattr(data, item.name)
         if value is None:
@@ -54,6 +53,8 @@ def validate_corrections(data: CorrectionData, config) -> None:
             raise ValueError(f'{item.name} contains non-finite values')
         if item.name in shapes and value.shape != shapes[item.name]:
             raise ValueError(f'{item.name} shape must be {shapes[item.name]}')
+        if item.name in ('spot_amplitude', 'spot_phase') and value.shape not in (beam_shape, lobe_shape):
+            raise ValueError(f'{item.name} requires {beam_shape[0]} beam values or {lobe_shape[0]} lobe values')
         if item.name == 'beam_width' and np.any(value <= 0):
             raise ValueError('beam_width factors must be positive')
         if item.name == 'beam_width' and config.mode == 'tem01' and not np.all(value == 1):
@@ -74,26 +75,29 @@ def load_corrections(config) -> CorrectionData:
             raise ValueError(f'unknown correction {name}')
         if entry is None or entry.get('enabled', True) is False:
             continue
-        path = Path(entry['path'])
-        if not path.is_absolute():
-            path = Path(config.preset_dir) / path
         unit = entry.get('unit')
         expected = 'rad' if 'phase' in name else ('gray' if name == 'lut' else 'factor')
         if unit != expected and not ('phase' in name and unit == 'gray' and entry.get('levels')):
             raise ValueError(f'{name} unit must be {expected}, or explicit gray/levels for phase')
-        if path.suffix.lower() == '.npy':
-            value = np.load(path, allow_pickle=False)
-        elif path.suffix.lower() == '.npz':
-            with np.load(path, allow_pickle=False) as z:
-                value = z[entry.get('key', 'data')].copy()
-        elif path.suffix.lower() in ('.txt', '.csv'):
-            value = np.loadtxt(path, delimiter=',' if path.suffix.lower() == '.csv' else None)
-        elif path.suffix.lower() == '.bmp':
-            from PIL import Image
-            with Image.open(path) as image:
-                value = np.asarray(image).copy()
+        if 'values' in entry:
+            if 'path' in entry:
+                raise ValueError(f'{name} must specify either inline values or a path')
+            value = np.asarray(entry['values'])
         else:
-            raise ValueError(f'unsupported correction format: {path.suffix}')
+            path = Path(config.preset_dir) / entry['path']
+            if path.suffix.lower() == '.npy':
+                value = np.load(path, allow_pickle=False)
+            elif path.suffix.lower() == '.npz':
+                with np.load(path, allow_pickle=False) as z:
+                    value = z[entry.get('key', 'data')].copy()
+            elif path.suffix.lower() in ('.txt', '.csv'):
+                value = np.loadtxt(path, delimiter=',' if path.suffix.lower() == '.csv' else None)
+            elif path.suffix.lower() == '.bmp':
+                from PIL import Image
+                with Image.open(path) as image:
+                    value = np.asarray(image).copy()
+            else:
+                raise ValueError(f'unsupported correction format: {path.suffix}')
         if unit == 'gray' and 'phase' in name:
             value = value / float(entry['levels']) * (2 * np.pi)
         if 'patch_size' in entry:

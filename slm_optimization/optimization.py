@@ -30,7 +30,7 @@ class _TensorProblem:
     patch_count: torch.Tensor  # (K,), group weight sums clamped to at least 1 for division.
     overlap: tuple[torch.Tensor, torch.Tensor, torch.Tensor]  # Rows, columns, and nonzero smooth weights.
     sample_pixel: tuple[torch.Tensor, torch.Tensor, torch.Tensor]  # (K, 16) rows, columns, and bicubic weights.
-    cache: dict[str, torch.Tensor]  # Target samples, overlap constants, and local curvature.
+    cache: dict[str, torch.Tensor]  # Target samples, overlap constants, and local phase reference.
 
 
 def make_initial_phase(problem, config, *, rng):
@@ -76,7 +76,7 @@ def make_initial_phase(problem, config, *, rng):
 
 
 def _patch_indices(problem, sampled_intensity, threshold):
-    """Build unpadded grouped pixel indices using nearest-sample assignment and intensity.
+    """Build grouped pixel indices using analytic lobe ownership or nearest-sample assignment.
 
     Args:
         problem: CPU OpticalProblem; spots are pixel (row, col), and ion holds region weights.
@@ -85,7 +85,8 @@ def _patch_indices(problem, sampled_intensity, threshold):
 
     Returns:
         (y, x, lengths): flat grouped pixel indices and K group counts.
-        Use normalized-coordinate distances; ties go to the earlier sample. Count each pixel once.
+        Count each pixel once. When no lobe map is available, use normalized-coordinate
+        distances to the samples, breaking ties in sample order.
         Zero-intensity samples receive no pixels; retain denominator protection and averaging for empty groups.
     """
     power = abs(problem.target)**2
@@ -96,18 +97,23 @@ def _patch_indices(problem, sampled_intensity, threshold):
         raise ValueError('all target sampling intensities are zero')
     y, x = np.nonzero((power > threshold*sampled_intensity[active].min()) &
                       (abs(problem.masks['ion']) > 0))
-    centers = np.asarray(problem.spots)/np.array(power.shape) #normalize
-    owners = np.empty(len(y), dtype=np.int64)
-    # Chunk distances to avoid a full-image-pixels * K tensor; execute only once in _prepare.
-    for begin in range(0, len(y), 2048):
-        end = begin+2048
-        distance = (y[begin:end, None]/power.shape[0]-centers[None, :, 0])**2 #
-        distance += (x[begin:end, None]/power.shape[1]-centers[None, :, 1])**2
-        distance[:, ~active] = np.inf
-        owners[begin:end] = distance.argmin(axis=1) # select the closest center for every power pixel
-    keep = power[y, x] > threshold*sampled_intensity[owners] 
-    y, x, owners = y[keep], x[keep], owners[keep] # mask by owner's intensity 
-    order = np.argsort(owners, kind='stable') #sort by owner index
+    if problem.lobe_owners is not None:
+        owners = problem.lobe_owners[y, x]
+        valid = (owners >= 0) & active[owners.clip(min=0)]
+        y, x, owners = y[valid], x[valid], owners[valid]
+    else:
+        centers = np.asarray(problem.spots)/np.array(power.shape)
+        owners = np.empty(len(y), dtype=np.int64)
+        # Bound the temporary pixel-by-sample distance array during preparation.
+        for begin in range(0, len(y), 2048):
+            end = begin+2048
+            distance = (y[begin:end, None]/power.shape[0]-centers[None, :, 0])**2
+            distance += (x[begin:end, None]/power.shape[1]-centers[None, :, 1])**2
+            distance[:, ~active] = np.inf
+            owners[begin:end] = distance.argmin(axis=1)
+    keep = power[y, x] > threshold*sampled_intensity[owners]
+    y, x, owners = y[keep], x[keep], owners[keep]
+    order = np.argsort(owners, kind='stable')
     return y[order], x[order], np.bincount(owners, minlength=count)
 
 
@@ -164,14 +170,22 @@ def _prepare(problem, config):
     count = torch.segment_reduce(weight, 'sum', lengths=lengths).clamp_min(1)  # Floor each group's denominator at one.
 
     target = ta[overlap_y, overlap_x]*torch.exp(1j*tp[overlap_y, overlap_x])*overlap[2]
-    compensation = torch.tensor(problem.compensation, dtype=dtype, device=device)
+    # HG nodal groups measure residuals against the full target phase on each selected pixel.
+    local_reference = (tp[py, px] if problem.lobe_owners is not None else
+                       torch.tensor(problem.compensation, dtype=dtype, device=device)[py, px])
     cache = {
         'overlap_target_conj': target.conj().resolve_conj(),  # Weighted target on smooth support.
         'overlap_target_norm': torch.sqrt(torch.sum(abs(target)**2)),
         'sampled_target_amplitude': sampled_amplitude,  # (K,), one value per spot.
         'sample_target_phase': tp[sy, sx],  # (K, 16), phase at each bicubic neighbor.
-        'patch_compensation': compensation[py, px],  # (L,), aligned with local indices.
+        'patch_compensation': local_reference,  # (L,), aligned with local indices.
     }
+    peaks = problem.spot_peak_amplitudes
+    if peaks is not None:
+        weights = torch.tensor(peaks.max()/peaks, dtype=dtype, device=device)
+        weighted_target = sampled_amplitude*weights
+        cache['amplitude_weights'] = weights
+        cache['normalized_weighted_target'] = weighted_target/(weighted_target.mean()+1e-12)
     return _TensorProblem(a, py, px, lengths, weight, count, overlap, sample_pixel, cache)
 
 
@@ -190,15 +204,15 @@ def _forward(amplitude, phase):
     return out/torch.sqrt(torch.sum(torch.abs(out)**2))
 
 
-def compute_loss(field, problem, *, step, config):
+def compute_loss(field, problem, *, config, step=None):
     """Compute four loss terms and their staged sum; phase uses scheme A.
 
     Args:
         field: Complex image-plane amplitude from _forward, not an intensity map.
         problem: _TensorProblem from _prepare with cached target values and indices
             matching the field shape and device.
-        step: Zero-based iteration index selecting the early or late loss stage.
-        config: RunConfig; first_round determines the stage transition.
+        step: Optional legacy calling argument. The current overlap selects the stage.
+        config: RunConfig specifying the stage transition and second-stage weights.
 
     Returns:
         Dictionary of total/overlap/amplitude/phase/local differentiable Torch scalars.
@@ -217,12 +231,21 @@ def compute_loss(field, problem, *, step, config):
     sy, sx, sw = problem.sample_pixel
     sfield = field[sy, sx]  # (K, 16), aligned with bicubic weights and target phases.
     sampled = (abs(sfield)*sw).sum(dim=1) / scale
-    expected = problem.cache['sampled_target_amplitude']
-    amp_loss = torch.mean((sampled/(sampled.mean()+1e-12)-expected/(expected.mean()+1e-12))**2) #1e-12 also for stablizing
+    # Equalize the intrinsic peak scale in both vectors while retaining target amplitude corrections.
+    amplitude_weights = problem.cache.get('amplitude_weights')
+    if amplitude_weights is not None:
+        sampled = sampled*amplitude_weights
+        expected_normalized = problem.cache['normalized_weighted_target']
+    else:
+        expected = problem.cache['sampled_target_amplitude']
+        expected_normalized = expected/(expected.mean()+1e-12)
+    amp_loss = (sampled/(sampled.mean()+1e-12)-expected_normalized).square().mean()
     # Target phase already includes design curvature; pixelwise subtraction cancels the common curvature.
-    # Apply cosine before interpolation so 2*pi branch jumps cannot create spurious fractional phase offsets.
-    phase_error = 1-torch.cos(torch.angle(sfield)-problem.cache['sample_target_phase'])
-    phase_loss = (phase_error * sw).sum(dim=1).mean()
+    # Average circular error with nonnegative weights normalized per sample.
+    phase_error = 2*torch.sin((torch.angle(sfield)-problem.cache['sample_target_phase'])/2).square() # 1-cos(dphi) = 2sin^2(dphi/2)
+    pw = sw.abs()
+    pw = pw / pw.sum(dim=1, keepdim=True)
+    phase_loss = (phase_error * pw).sum(dim=1).mean()
     # local phase nonuniformity loss
     patch = torch.remainder(torch.angle(field[problem.patch_y, problem.patch_x])-
                                 problem.cache['patch_compensation'], 2*torch.pi)
@@ -232,9 +255,11 @@ def compute_loss(field, problem, *, step, config):
     resultant = (torch.hypot(sine, cosine)/problem.patch_count).clamp(1e-7, 1.-1e-7)
     local_loss = torch.sqrt(-2*torch.log(resultant)+1e-7).mean()
     # sum up
-    total = overlap
-    if step >= (2000 if config.first_round else 200):
-        total = total+500*local_loss+200*amp_loss+10000*phase_loss
+    if overlap.detach() > config.target_overlap:
+        total = overlap
+    else:
+        total = (config.stage2_overlap_weight*overlap + config.stage2_local_weight*local_loss
+                 + config.stage2_amplitude_weight*amp_loss + config.stage2_phase_weight*phase_loss)
     return dict(total=total, overlap=overlap, amplitude=amp_loss, phase=phase_loss, local=local_loss)
 
 
@@ -265,16 +290,17 @@ def evaluate(field, problem):
     return result
 
 
-def optimize_phase(problem, config, *, initial_phase=None, observer=None):
-    """Run Adam with explicit initial-phase priority and original stop/report timing.
+def optimize_phase(problem, config, *, initial_phase=None, observer=None, cancel_check=None):
+    """Run Adam for max_steps unless the caller cancels or numerical evaluation fails.
 
     Args:
         problem: CPU OpticalProblem built by build_problem, not a legacy Wu object.
-        config: RunConfig defining device, precision, Adam, stopping, and recording.
+        config: RunConfig defining device, precision, Adam, step count, and recording.
         initial_phase: Optional real NumPy phase matching the computational grid, in radians;
             takes priority over random initialization and is copied independently.
         observer: Optional observer(completed_steps, metrics), with one-based steps
             and detached scalars, called at recording intervals, stopping, or the final step.
+        cancel_check: Optional zero-argument callback that may raise between updates.
 
     Returns:
         OptimizationResult. phase is after the final update; reported_field is before
@@ -282,10 +308,11 @@ def optimize_phase(problem, config, *, initial_phase=None, observer=None):
         Arrays are CPU NumPy; history and both sets of metrics are recorded separately.
     """
     return _optimize_phase(problem, config, initial_phase=initial_phase, observer=observer,
-                           prepare=_prepare, loss_fn=compute_loss)
+                           prepare=_prepare, loss_fn=compute_loss, legacy_stopping=False, cancel_check=cancel_check)
 
 
-def _optimize_phase(problem, config, *, initial_phase, observer, prepare, loss_fn):
+def _optimize_phase(problem, config, *, initial_phase, observer, prepare, loss_fn,
+                    legacy_stopping=True, cancel_check=None):
     """Run the shared Adam loop with a preparation function and loss implementation."""
     if initial_phase is None:
         initial_phase, meta = make_initial_phase(problem, config, rng=np.random.default_rng(config.seed))
@@ -300,8 +327,10 @@ def _optimize_phase(problem, config, *, initial_phase, observer, prepare, loss_f
                          dtype=data.amplitude.dtype, requires_grad=True)
     optimizer = torch.optim.Adam([phase], lr=config.learning_rate)
     history = []
-    # The original double best_loss comparison increments patience every step and never restores best_phi; preserve its step-limit semantics.
-    for step in range(min(config.max_steps, config.patience)):
+    limit = min(config.max_steps, config.patience) if legacy_stopping else config.max_steps
+    for step in range(limit):
+        if cancel_check is not None:
+            cancel_check()
         optimizer.zero_grad()
         field = _forward(data.amplitude, phase)
         losses = loss_fn(field, data, step=step, config=config)
@@ -309,8 +338,8 @@ def _optimize_phase(problem, config, *, initial_phase, observer, prepare, loss_f
             raise FloatingPointError('non-finite optimization loss')
         losses['total'].backward()
         optimizer.step()
-        stop = losses['overlap'].item() < config.target_loss
-        if (step+1) % config.record_every == 0 or stop or step+1 == min(config.max_steps, config.patience):
+        stop = legacy_stopping and losses['overlap'].item() < config.target_loss
+        if (step+1) % config.record_every == 0 or stop or step+1 == limit:
             row = {'step': step+1, **{k: v.detach().item() for k, v in losses.items()}}
             history.append(row)
             if observer is not None:

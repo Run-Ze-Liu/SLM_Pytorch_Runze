@@ -1,0 +1,14 @@
+# Install with this project's Python environment: python -m pip install -r requirements.txt
+# Runtime dependencies for optimization, processing, GUI, and SLM display.
+numpy>=1.26
+torch>=2.6
+Pillow>=10
+scipy>=1.11
+scikit-image>=0.26
+matplotlib>=3.8
+PyQt5>=5.15
+opencv-python>=4.8
+screeninfo>=0.8
+
+# Real FLIR cameras additionally require the vendor's Spinnaker SDK and its
+# matching spinnaker_python-*-cp312-cp312-win_amd64.whl, installed separately.

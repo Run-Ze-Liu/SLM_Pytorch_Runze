@@ -12,7 +12,8 @@ def main(argv=None):
     parser.add_argument('--repeats', type=int)
     parser.add_argument('--seed', type=int)
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'])
-    parser.add_argument('--output', default='runs')
+    parser.add_argument('--output', help='Parent directory for optimization results')
+    parser.add_argument('--task-name', help='Name used in the results directory')
     parser.add_argument('--threads', type=int, help='Explicitly set the number of CPU processes')
     args = parser.parse_args(argv)
     overrides = {key: val for key, val in {'max_steps': args.steps, 'repeats': args.repeats,
@@ -21,7 +22,8 @@ def main(argv=None):
     if args.threads is not None:
         import torch
         torch.set_num_threads(args.threads)
-    results = run_batch([config], output_root=args.output, repeats=config.repeats)
+    results = run_batch([config], output_root=args.output or config.output_root, repeats=config.repeats,
+                        task_name=args.task_name)
     for result in results:
         print(result.run_dir)
     return 0
