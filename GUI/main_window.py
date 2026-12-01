@@ -1,5 +1,5 @@
 """Build the SLM window and translate operator actions into experiment tasks."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 from uuid import uuid4
@@ -7,14 +7,14 @@ from uuid import uuid4
 import numpy as np
 from PIL import Image
 from PyQt5 import QtWidgets as W
-from PyQt5.QtCore import QLocale, Qt
+from PyQt5.QtCore import QLocale, QSettings, Qt
 from PyQt5.QtGui import QDoubleValidator
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
+from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 
 from data_processing.phase_extraction import phasemap_3step
 from data_processing.report import plot_measurement
-from hardware_control.camera import CameraConfig, FlirCamController
+from hardware_control.camera import CameraConfig, FlirCamController, list_cameras, nearest_camera_roi
 from hardware_control.fake_devices import FakeCamController, FakeSLMController
 from hardware_control.slm import SLMConfig, SLMController, list_monitors
 from slm_optimization.config import RunConfig, load_preset, validate_config
@@ -100,6 +100,8 @@ class MainWindow(W.QMainWindow):
         self._optimization_page()
         self._measurement_page()
         self._calibration_page()
+        self._restore_defaults()
+        self._track_defaults()
         self.status = W.QLabel()
         self.status.setWordWrap(True)
         self.layout.addWidget(self.status)
@@ -144,6 +146,8 @@ class MainWindow(W.QMainWindow):
         result = W.QWidget()
         result_layout = W.QVBoxLayout(result)
         result_layout.setContentsMargins(0, 0, 0, 0)
+        # Each result canvas supports rectangle zoom, pan, and restoring its original view.
+        result_layout.addWidget(NavigationToolbar2QT(canvas, result))
         result_layout.addWidget(canvas, 1)
         grid.addWidget(result, 1)
         self.tabs.addTab(page, name)
@@ -234,9 +238,11 @@ class MainWindow(W.QMainWindow):
         body.addLayout(form)
         cam = self.camera_config
         slm = self.slm_config
-        serial = self._line(form, 'Camera serial', cam.serial or '')
+        serial = W.QComboBox()
+        form.addRow('Camera serial', serial)
         exposure = self._line(form, 'Exposure (µs, keep if blank)', cam.exposure_us or '')
         auto = W.QCheckBox()
+        auto.setChecked(self._user_settings().value('auto_exposure', False, type=bool) if not self.simulated else False)
         form.addRow('Enable auto exposure', auto)
         gain = self._line(form, 'Gain (dB)', '' if cam.gain_db is None else cam.gain_db)
         roi = self._line(form, 'ROI [x, y, width, height]', json.dumps(cam.roi) if cam.roi else '')
@@ -244,7 +250,8 @@ class MainWindow(W.QMainWindow):
         timeout = self._line(form, 'Timeout (ms)', cam.timeout_ms)
         backend = self._choice(form, 'SLM backend', ['opencv', 'dll'])
         backend.setCurrentText(slm.backend)
-        monitor = self._line(form, 'Screen index', '' if slm.monitor_index is None else slm.monitor_index)
+        monitor = W.QComboBox()
+        form.addRow('SLM screen', monitor)
         native = self._line(form, 'DLL monitor number', '' if slm.dll_monitor_no is None else slm.dll_monitor_no)
         dll = self._line(form, 'Display DLL', slm.dll_path or '')
         control = self._line(form, 'Drive-control DLL', slm.control_dll_path or '')
@@ -259,18 +266,65 @@ class MainWindow(W.QMainWindow):
         message.setWordWrap(True)
         body.addWidget(message)
 
+        def refresh_cameras():
+            """List attached cameras without changing the saved selection or opening one."""
+            selected = serial.currentData() or cam.serial
+            serial.clear()
+            if self.simulated:
+                serial.addItem('Simulated camera', None)
+                return
+            try:
+                detected = list_cameras()
+                for number in detected:
+                    serial.addItem(number, number)
+                if not detected:
+                    serial.addItem('No FLIR camera detected', None)
+                index = serial.findData(selected)
+                if index >= 0:
+                    serial.setCurrentIndex(index)
+            except RuntimeError as error:
+                serial.addItem('Camera detection unavailable', None)
+                message.setText(str(error))
+
+        def refresh_screens():
+            """List physical displays and retain the selected screen when present."""
+            selected = monitor.currentData()
+            if selected is None:
+                selected = slm.monitor_index
+            monitor.clear()
+            try:
+                screens = list_monitors()
+                for screen in screens:
+                    monitor.addItem(f'{screen.index}: {screen.name} ({screen.width}×{screen.height})', screen.index)
+                if not screens:
+                    monitor.addItem('No screens detected', None)
+                index = monitor.findData(selected)
+                if index >= 0:
+                    monitor.setCurrentIndex(index)
+            except RuntimeError as error:
+                monitor.addItem('Screen detection unavailable', None)
+                message.setText(str(error))
+
+        refresh_cameras()
+        refresh_screens()
+
         def save_settings():
             """Freeze the input fields before submitting a worker task."""
+            selected_roi = nearest_camera_roi(json.loads(roi.text())) if roi.text().strip() else None
+            roi.setText(json.dumps(selected_roi) if selected_roi is not None else '')
             self.camera_config = CameraConfig(
-                serial.text().strip() or None, float(exposure.text()) if exposure.text() else None,
-                float(gain.text()) if gain.text() else None, json.loads(roi.text()) if roi.text() else None,
+                serial.currentData(), float(exposure.text()) if exposure.text() else None,
+                float(gain.text()) if gain.text() else None, selected_roi,
                 fmt.text() or None, int(timeout.text()))
             self.slm_config = SLMConfig(
-                backend=backend.currentText(), monitor_index=int(monitor.text()) if monitor.text() else None,
+                backend=backend.currentText(), monitor_index=monitor.currentData(),
                 dll_path=dll.text() or None, control_dll_path=control.text() or None,
                 dll_monitor_no=int(native.text()) if native.text() else None,
                 window_no=slm.window_no, offset_xy=slm.offset_xy, low_noise=slm.low_noise, slm_id=slm.slm_id)
             self._replay_path = replay.text()
+            self._save_device_defaults()
+            if not self.simulated:
+                self._user_settings().setValue('auto_exposure', auto.isChecked())
 
         def camera_connect():
             """Open the selected camera on the acquisition thread."""
@@ -312,7 +366,7 @@ class MainWindow(W.QMainWindow):
                 index = self.slm_config.monitor_index
                 monitor = next((item for item in list_monitors() if item.index == index), None)
                 if monitor is None:
-                    raise ValueError('Select a screen from List screens before connecting the SLM')
+                    raise ValueError('Select a detected SLM screen before connecting')
                 shape = monitor.height, monitor.width
             self.bridge.close()
             self.bridge.device = FakeSLMController(shape) if self.simulated else SLMController(shape, self.slm_config)
@@ -325,20 +379,128 @@ class MainWindow(W.QMainWindow):
                 self._submit('Disconnect camera', lambda task: self.workflow.camera.close())
             dialog.accept()
 
-        def enumerate_monitors():
-            """Show the OS enumeration without opening a display."""
-            message.setText('\n'.join(f'{m.index}  {m.name}  {m.width}×{m.height} at ({m.x}, {m.y})'
-                                      for m in list_monitors()))
-
         for name, action in [('Connect / apply camera settings', camera_connect),
-                             ('Disconnect camera', camera_close), ('List screens', enumerate_monitors),
+                             ('Disconnect camera', camera_close), ('Refresh cameras', refresh_cameras),
                              ('Connect / apply SLM settings', slm_connect), ('Disconnect SLM', self.bridge.close),
+                             ('Refresh screens', refresh_screens),
                              ('Request SLM low noise', self.bridge.set_slm_low_noise),
                              ('Save settings', save_settings)]:
             self._button(name, action, body)
         # Dialog widgets are temporary and do not participate in the main window busy state.
         del self._controls[original_controls:]
         dialog.exec_()
+
+    @staticmethod
+    def _user_settings():
+        """Keep operator defaults outside task archives and bundled presets."""
+        return QSettings('SLM Research', 'SLM_Pytorch_clean')
+
+    def _save_device_defaults(self):
+        """Remember applied camera and SLM settings for the next launch."""
+        if not self.simulated:
+            values = {'camera': asdict(self.camera_config), 'slm': asdict(self.slm_config)}
+            settings = self._user_settings()
+            settings.setValue('devices', json.dumps(values, default=str))
+            settings.sync()
+
+    def _save_defaults(self):
+        """Remember visible numerical inputs without changing any experiment preset."""
+        if self.simulated:
+            return
+        values = {
+            'base_config': self._base_config.snapshot(),
+            'target_fields': {key: entry.text() for key, entry in self.target_fields.items()},
+            'target_vectors': {key: entry.text() for key, entry in self.target_vectors.items()},
+            'target_mode': self.target_mode.currentText(),
+            'task_name': self.optimization_name.text(), 'output': self.output.text(),
+            'simulation': {key: entry.text() for key, entry in self._simulation_fields().items()},
+            'pattern_kind': self.pattern_kind.currentText(), 'pattern_args': self.pattern_args.text(),
+            'sim_correction_file': self.sim_correction_file.text(),
+            'sim_correction_enabled': self.sim_correction.isChecked(),
+            'sim_subtract_curvature': self.sim_subtract_curvature.isChecked(),
+            'sim_curvature': self.sim_curvature.text(),
+            'measurement': {key: getattr(self, key).text() for key in
+                            ('repeats', 'settle', 'discard', 'match_radius', 'reference_beam',
+                             'measure_curvature', 'scan_dwell')},
+            'calibration': {key: getattr(self, key).text() for key in
+                            ('cal_area', 'cal_waist', 'cal_counts', 'cal_block', 'cal_slm_file',
+                             'cal_preset', 'cal_name')},
+            'scan_kind': self.scan_kind.currentText(), 'scan_geometry': self._scan_geometry_json,
+            'measure_subtract_curvature': self.measure_subtract_curvature.isChecked(),
+            'cal_analysis_options': self.cal_analysis_options.isChecked(),
+        }
+        settings = self._user_settings()
+        settings.setValue('controls', json.dumps(values, default=str))
+        settings.sync()
+
+    def _restore_defaults(self):
+        """Restore the last edited controls, leaving a fresh install's defaults visible."""
+        if self.simulated:
+            return
+        settings = self._user_settings()
+        try:
+            devices = json.loads(settings.value('devices', '{}'))
+            self.camera_config = CameraConfig(**devices.get('camera', asdict(self.camera_config)))
+            self.slm_config = SLMConfig(**devices.get('slm', asdict(self.slm_config)))
+            values = json.loads(settings.value('controls', '{}'))
+            if 'base_config' in values:
+                base = values['base_config']
+                for key in ('hardware_shape', 'pixel_pitch_m', 'array_shape', 'mask_radii',
+                            'steering_deg', 'phase_offsets_deg'):
+                    if key in base:
+                        base[key] = tuple(base[key])
+                self._set_config(RunConfig(**base))
+            for key, value in values.get('target_fields', {}).items():
+                if key in self.target_fields:
+                    self.target_fields[key].setText(value)
+            for key, value in values.get('target_vectors', {}).items():
+                if key in self.target_vectors:
+                    self.target_vectors[key].setText(value)
+            self.target_mode.setCurrentText(values.get('target_mode', self.target_mode.currentText()))
+            self.optimization_name.setText(values.get('task_name', self.optimization_name.text()))
+            self.output.setText(values.get('output', self.output.text()))
+            for key, value in values.get('simulation', {}).items():
+                if key in self._simulation_fields():
+                    self._simulation_fields()[key].setText(value)
+            self.pattern_kind.setCurrentText(values.get('pattern_kind', self.pattern_kind.currentText()))
+            self.pattern_args.setText(values.get('pattern_args', self.pattern_args.text()))
+            self.sim_correction_file.setText(values.get('sim_correction_file', ''))
+            self.sim_correction.setChecked(values.get('sim_correction_enabled', False))
+            self.sim_subtract_curvature.setChecked(values.get('sim_subtract_curvature', False))
+            self.sim_curvature.setText(values.get('sim_curvature', self.sim_curvature.text()))
+            self._sim_curvature_value = float(self.sim_curvature.text())
+            for key, value in values.get('measurement', {}).items():
+                if hasattr(self, key):
+                    getattr(self, key).setText(value)
+            for key, value in values.get('calibration', {}).items():
+                if hasattr(self, key):
+                    getattr(self, key).setText(value)
+            self.scan_kind.setCurrentText(values.get('scan_kind', self.scan_kind.currentText()))
+            self._scan_geometry_json = values.get('scan_geometry', self._scan_geometry_json)
+            self.measure_subtract_curvature.setChecked(values.get('measure_subtract_curvature', False))
+            self.cal_analysis_options.setChecked(values.get('cal_analysis_options', False))
+        except (TypeError, ValueError, KeyError, OSError):
+            pass  # A damaged local preference must not prevent the GUI opening.
+
+    def _track_defaults(self):
+        """Save edits on focus change and after choosing a different mode."""
+        if self.simulated:
+            return
+        fields = [*self.target_fields.values(), *self.target_vectors.values(),
+                  self.optimization_name, self.output, *self._simulation_fields().values(),
+                  self.sim_curvature, self.pattern_args, self.sim_correction_file]
+        fields += [getattr(self, key) for key in
+                   ('repeats', 'settle', 'discard', 'match_radius', 'reference_beam',
+                    'measure_curvature', 'scan_dwell', 'cal_area', 'cal_waist',
+                    'cal_counts', 'cal_block', 'cal_slm_file', 'cal_preset', 'cal_name')]
+        for entry in fields:
+            entry.editingFinished.connect(self._save_defaults)
+        self.target_mode.currentTextChanged.connect(self._save_defaults)
+        self.scan_kind.currentTextChanged.connect(self._save_defaults)
+        self.pattern_kind.currentTextChanged.connect(self._save_defaults)
+        for checkbox in (self.sim_correction, self.sim_subtract_curvature,
+                         self.measure_subtract_curvature, self.cal_analysis_options):
+            checkbox.toggled.connect(self._save_defaults)
 
     def _fake_slm_shape(self):
         """Use the selected archive or the active page's own device geometry."""
@@ -363,8 +525,14 @@ class MainWindow(W.QMainWindow):
         self.sim_metrics.setWordWrap(True)
         self.sim_canvas.parentWidget().layout().addWidget(self.sim_metrics)
         form, geometry, optics = self._forms(panel, 3)
-        self.pattern_kind = self._choice(form, 'Pattern', ['Flat', 'Steering', 'Random', 'Zernike'])
-        self.pattern_args = self._line(form, 'Parameters (JSON)', '[0]')
+        pattern = W.QHBoxLayout()
+        pattern_kind_form, pattern_args_form = W.QFormLayout(), W.QFormLayout()
+        self.pattern_kind = self._choice(pattern_kind_form, 'Pattern', ['Flat', 'Steering', 'Random', 'Zernike'])
+        self.pattern_args = self._line(pattern_args_form, 'Parameters (JSON)', '[0]')
+        pattern.addLayout(pattern_kind_form, 1)
+        pattern.addLayout(pattern_args_form, 1)
+        form.addRow(pattern)
+        self.sim_pad = self._line(form, 'FFT pad factor')
         file_control = W.QWidget()
         file_row = W.QHBoxLayout(file_control)
         file_row.setContentsMargins(0, 0, 0, 0)
@@ -382,23 +550,9 @@ class MainWindow(W.QMainWindow):
                  'Zernike': '[[2, 0, 1]]'}[kind]))
         self.sim_shape = self._line(geometry, 'SLM [rows, cols]')
         self.sim_width = self._line(geometry, 'Input widths [row, col]')
-        self.sim_pad = self._line(geometry, 'FFT pad factor')
-        self.sim_x_range = self._line(form, 'X range [min, max]', 'null')
-        self.sim_y_range = self._line(geometry, 'Y range [min, max]', 'null')
-        for entry in (self.sim_x_range, self.sim_y_range):
-            entry.setToolTip('Use the plot units (pixels or µm). Enter null for the full axis.')
-            entry.returnPressed.connect(lambda: self._guard(self._apply_sim_range))
-        self.sim_wavelength = self._line(optics, 'Wavelength (nm)')
-        self.sim_focal = self._line(optics, 'Focal lengths [row, col] (m)')
-        self.sim_focal.setToolTip('null displays image pixels; focal lengths set the image-plane axes in µm')
-        self.sim_correction = W.QCheckBox('SLM correction NPY')
-        self.sim_correction.setToolTip('Apply the selected SLM phase correction')
-        correction_file, self.sim_correction_file = self._path_widgets('SLM correction NPY')
-        optics.addRow(self.sim_correction, correction_file)
-        self.sim_correction_file.setPlaceholderText('Optional')
         self.sim_subtract_curvature = W.QCheckBox('Curvature number')
         self.sim_subtract_curvature.setToolTip('Subtract this curvature from the propagated image phase')
-        self.sim_curvature = self._line(optics, self.sim_subtract_curvature, '0')
+        self.sim_curvature = self._line(geometry, self.sim_subtract_curvature, '0')
         self.sim_curvature.setToolTip('Press Enter to apply the number')
         validator = QDoubleValidator(self.sim_curvature)
         locale = QLocale.c()
@@ -407,11 +561,18 @@ class MainWindow(W.QMainWindow):
         self.sim_curvature.setValidator(validator)
         self.sim_curvature.returnPressed.connect(self._commit_sim_curvature)
         self.sim_subtract_curvature.toggled.connect(self._refresh_sim_phase)
+        self.sim_wavelength = self._line(optics, 'Wavelength (nm)')
+        self.sim_focal = self._line(optics, 'Focal lengths [row, col] (m)')
+        self.sim_focal.setToolTip('null displays image pixels; focal lengths set the image-plane axes in µm')
+        self.sim_correction = W.QCheckBox('SLM correction NPY')
+        self.sim_correction.setToolTip('Apply the selected SLM phase correction')
+        correction_file, self.sim_correction_file = self._path_widgets('SLM correction NPY')
+        optics.addRow(self.sim_correction, correction_file)
+        self.sim_correction_file.setPlaceholderText('Optional')
         actions = self._row(panel)
         self._button('Generate pattern', self._generate, actions).setObjectName('generatePattern')
         self._button('Save phase', self._save_phase, actions)
         self._button('Propagate', self._simulate, actions).setObjectName('propagatePattern')
-        self._button('Apply plot range', self._apply_sim_range, actions).setObjectName('applySimulationRange')
         self._button('Display on SLM', self._display_phase, actions)
         actions.setSpacing(8)
         for index in range(actions.count()):
@@ -470,8 +631,8 @@ class MainWindow(W.QMainWindow):
         self.target_fields['waist_row_px'].setToolTip(
             'TEM00-equivalent 1/e² intensity radius in FFT row pixels, before any per-beam width correction')
         self.target_vectors = {key: self._line(vectors, label) for key, (label, _) in VECTOR_FIELDS.items()}
-        for entry in self.target_vectors.values():
-            entry.setPlaceholderText('Preset default or [values]')
+        self.target_vectors['spot_amplitude'].setPlaceholderText('Default: 1 per beam · or [values]')
+        self.target_vectors['spot_phase'].setPlaceholderText('Default: 0 rad per beam · or [values]')
         self.target_fields['positions'].setToolTip('null uses the regular array; coordinates are offsets from center')
         self.target_fields['hg_order'].setToolTip('Hermite–Gaussian orders [m, n]')
         self.target_fields['angles_deg'].setToolTip('null uses 90 degrees; otherwise supply one angle per beam')
@@ -512,7 +673,7 @@ class MainWindow(W.QMainWindow):
             'loadMeasurementSLMCorrection')
         frames, settling, buffer, match, feedback = self._forms(panel, 5)
         self.repeats = self._line(frames, 'Frames per phase', 1)
-        self.settle = self._line(settling, 'Settle (s)', '')
+        self.settle = self._line(settling, 'Settle (s)', 0 if self.simulated else .3)
         self.discard = self._line(buffer, 'Discard frames', 0 if self.simulated else 1)
         self.discard.setToolTip('Number of buffered camera frames to discard after changing the SLM pattern.')
         self.match_radius = self._line(match, 'Match radius (px)', 8)
@@ -589,7 +750,7 @@ class MainWindow(W.QMainWindow):
         self.metrics = W.QPlainTextEdit()
         self.metrics.setReadOnly(True)
         self.beam_table = W.QTableWidget(0, 5)
-        self.beam_table.setHorizontalHeaderLabels(['Beam', 'Row', 'Col', 'Fitted peak', 'Phase (deg)'])
+        self.beam_table.setHorizontalHeaderLabels(['Beam', 'Row', 'Col', 'Fitted peak', 'Phase (rad)'])
         self.beam_table.horizontalHeaderItem(3).setToolTip('Fitted Gaussian peak intensity above the local background')
         self.beam_table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
         self.beam_table.horizontalHeader().setSectionResizeMode(W.QHeaderView.Stretch)
@@ -728,6 +889,8 @@ class MainWindow(W.QMainWindow):
         extra = read_settings(path).get('gui', {}) if Path(path).is_file() else {}
         self._set_config(config)
         self._load_gui_options(extra)
+        if hasattr(self, 'status'):
+            self._save_defaults()
 
     def _load_gui_options(self, values):
         """Restore the optimization export settings from a preset."""
@@ -894,6 +1057,7 @@ class MainWindow(W.QMainWindow):
                 problem.setText(str(error))
                 return
             self._base_config, self._zernike = candidate, terms
+            self._save_defaults()
             dialog.accept()
 
         buttons.accepted.connect(save)
@@ -970,7 +1134,7 @@ class MainWindow(W.QMainWindow):
     def _preview_camera(self):
         """Acquire a single frame in the worker and show it on the Measurement tab."""
         self.tabs.setCurrentIndex(2)
-        self._submit('Camera preview', self.workflow.preview_camera,
+        self._submit('Camera preview', lambda task: self.workflow.preview_camera(task=task),
                      lambda frame: self._plot(self.measure_canvas, [('Camera preview', frame.image, 'viridis')]))
 
     def _generate(self):
@@ -1081,40 +1245,12 @@ class MainWindow(W.QMainWindow):
         image.axes.set_title(title)
         self.sim_canvas.draw_idle()
 
-    def _sim_plot_limits(self):
-        """Parse optional increasing limits in the displayed axis units."""
-        limits = []
-        for label, entry in (('X', self.sim_x_range), ('Y', self.sim_y_range)):
-            pair = json.loads(entry.text().strip() or 'null')
-            if pair is not None and (
-                not isinstance(pair, list) or len(pair) != 2
-                or any(type(value) not in (int, float) or not np.isfinite(value) for value in pair)
-                or pair[0] >= pair[1]
-            ):
-                raise ValueError(f'{label} range needs [min, max] with min < max, or null')
-            limits.append(pair)
-        return limits
-
-    def _apply_sim_range(self, limits=None):
-        """Update both propagated views without recomputing the field."""
-        if limits is None:
-            limits = self._sim_plot_limits()
-        if self._sim_phase_preview is None:
-            return
-        xlim, ylim = limits
-        for image in self._sim_phase_preview[0]:
-            left, right, bottom, top = image.get_extent()
-            image.axes.set_xlim(xlim if xlim is not None else (left, right))
-            image.axes.set_ylim(ylim[::-1] if ylim is not None else (bottom, top))
-        self.sim_canvas.draw_idle()
-
     def _simulate(self):
         """Propagate an ideal incident beam with the current radians phase."""
         if self._phase_is_encoded:
             raise ValueError('Simulation requires a radians phase array')
         config, widths, focal = self._simulation_settings()
         phase = self.phase
-        limits = self._sim_plot_limits()
         # The forward FFT shifts by N times the phase-ramp frequency, modulo the FFT grid.
         frequency = (np.asarray(self._sim_steering_frequency)+.5) % 1.-.5
         shape = np.asarray(config.shape)
@@ -1167,8 +1303,13 @@ class MainWindow(W.QMainWindow):
             images = self._plot(self.sim_canvas, [
                 ('Image amplitude'+units, abs(field), 'viridis', options),
                 (title, raw_phase, 'coolwarm', {**options, 'vmin': -np.pi, 'vmax': np.pi})])
+            amplitude_axes, phase_axes = (image.axes for image in images)
+            for source_axes, target_axes in ((amplitude_axes, phase_axes), (phase_axes, amplitude_axes)):
+                source_axes.callbacks.connect('xlim_changed',
+                                              lambda axes, target=target_axes: target.set_xlim(axes.get_xlim(), emit=False))
+                source_axes.callbacks.connect('ylim_changed',
+                                              lambda axes, target=target_axes: target.set_ylim(axes.get_ylim(), emit=False))
             self._sim_phase_preview = images, raw_phase, config, shift, title
-            self._apply_sim_range(limits)
             if self.sim_subtract_curvature.isChecked():
                 self._refresh_sim_phase()
             if metrics is None:
@@ -1399,18 +1540,15 @@ class MainWindow(W.QMainWindow):
             target = {**target, 'corrections': resolved_correction_sources(target['corrections'], saved.preset_dir)}
             self._base_config = replace(self._base_config, evaluation_target=target)
         self.run_label.setText(f'Run {run.run_dir.name}\n{run.optimization.steps} steps\n{run.run_dir}')
-        path = run.run_dir/'reconstructed_intensity.png'
-        if path.exists():
-            with Image.open(path) as image:
-                intensity = np.array(image)
-        else:
-            intensity = abs(run.optimization.reconstructed_field)**2
+        intensity = np.load(run.run_dir/'reconstructed_intensity.npy', allow_pickle=False)
         figure = self.opt_canvas.figure
         figure.clear()
         axes = figure.subplots(1, 3)
         axes[0].imshow(np.angle(np.exp(1j*run.products['export_phase'])), cmap='coolwarm', vmin=-np.pi, vmax=np.pi)
         axes[0].set_title('Exported SLM phase')
-        axes[1].imshow(intensity, cmap='viridis')
+        rows, cols = run.problem.amplitude.shape
+        pixel_aspect = (cols*saved.pixel_pitch_m[1])/(rows*saved.pixel_pitch_m[0])
+        axes[1].imshow(intensity, cmap='viridis', aspect=pixel_aspect)
         axes[1].set_title('Reconstructed intensity')
         history = run.optimization.history
         steps = [row['step'] for row in history]
@@ -1603,7 +1741,7 @@ class MainWindow(W.QMainWindow):
             peak = f'{beam.amplitude:.3g}' if beam.amplitude is not None else '—'
             values = (str(beam.beam_id) if beam.beam_id is not None else 'Unmatched',
                       f'{beam.center[0]:.2f}', f'{beam.center[1]:.2f}', peak,
-                      f'{np.rad2deg(phase):.3f}' if phase is not None else '—')
+                      f'{phase:.3f}' if phase is not None else '—')
             for col, value in enumerate(values):
                 item = W.QTableWidgetItem(value)
                 if beam.error:
@@ -1818,6 +1956,7 @@ class MainWindow(W.QMainWindow):
                 if external.isChecked():
                     updated['external_reference'] = True
             self._scan_geometry_json = json.dumps(updated)
+            self._save_defaults()
             dialog.accept()
 
         buttons.accepted.connect(save)
@@ -2051,6 +2190,7 @@ class MainWindow(W.QMainWindow):
                 raise ValueError('The calibration file must contain a finite curvature')
             self.target_fields['curvature'].setText(str(candidate))
             self._loaded_curvature = candidate, str(Path(path).resolve())
+            self._save_defaults()
             self.status.setText(f'Curvature {candidate:.6g} loaded from {Path(path).name}')
 
     def _apply_reference_phase(self):
@@ -2155,6 +2295,7 @@ class MainWindow(W.QMainWindow):
     def closeEvent(self, event):
         """Request cooperative stop without blocking the Qt event loop."""
         if self._can_close:
+            self._save_defaults()
             event.accept()
             return
         event.ignore()

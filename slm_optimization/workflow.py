@@ -202,22 +202,25 @@ def save_run(result, run_dir, config, *, created_at=None, preset_slm_phase_appli
 
         rows, cols = exported_field.shape
         height, width = reconstructed_crop.shape
-        # Correct the display aspect using the FFT grid dimensions.
-        display_size = (width, max(1, round(height*cols/rows)))
+        # Only the PNG preview is resampled; numeric FFT pixels remain available unchanged.
+        pixel_aspect = (cols*config.pixel_pitch_m[1])/(rows*config.pixel_pitch_m[0])
+        display_size = (width, max(1, round(height*pixel_aspect)))
         intensity = np.abs(reconstructed_crop)**2
+        np.save(run_dir/'reconstructed_intensity.npy', intensity, allow_pickle=False)
         peak = intensity.max()
         # Linear intensity uses the crop peak and the viridis color scale.
         intensity_display = intensity/peak if peak > 0 else intensity
-        # Nearest-neighbor display resizing preserves sampled values and phase colors.
+        # Smooth preview scaling avoids repeated rows; the NPY retains exact samples.
         intensity_rgb = colormaps['viridis'](intensity_display, bytes=True)[..., :3]
         Image.fromarray(intensity_rgb).resize(
-            display_size, Image.Resampling.NEAREST).save(run_dir/'reconstructed_intensity.png')
+            display_size, Image.Resampling.BILINEAR).save(run_dir/'reconstructed_intensity.png')
         # Remove only the design curvature, retaining any intrinsic TEM mode phase.
         compensation = result.problem.compensation[crop_ymin:crop_ymax, crop_xmin:crop_xmax]
         residual_phase = np.angle(reconstructed_crop*np.exp(-1j*compensation))
+        np.save(run_dir/'reconstructed_phase.npy', residual_phase, allow_pickle=False)
         phase_rgb = colormaps['coolwarm']((residual_phase+np.pi)/(2*np.pi), bytes=True)[..., :3]
         Image.fromarray(phase_rgb).resize(
-            display_size, Image.Resampling.NEAREST).save(run_dir/'reconstructed_phase.png')
+            display_size, Image.Resampling.BILINEAR).save(run_dir/'reconstructed_phase.png')
     metadata = {'steps': opt.steps, 'phase_iteration': opt.steps,
                 'reported_field_iteration': opt.steps-1, 'seed': opt.seed_metadata,
                 'mask_geometry': 'physical_circle_original_major_axis',

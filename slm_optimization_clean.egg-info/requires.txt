@@ -1,0 +1,13 @@
+numpy<2,>=1.26.4
+torch==2.12.0+cu130
+Pillow>=10
+scipy<1.18,>=1.11
+scikit-image>=0.26
+matplotlib>=3.8
+
+[gui]
+PyQt5>=5.15
+
+[hardware-display]
+opencv-python<4.12,>=4.8
+screeninfo>=0.8

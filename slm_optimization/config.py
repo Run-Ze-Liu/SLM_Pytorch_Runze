@@ -32,7 +32,7 @@ class RunConfig:
     waist_scale: float = 0.55 / 0.62  # Multiplier in the empirical target beam width formula.
     waist_reference_rows: int = 1024  # Reference row count in the empirical target beam width formula.
     waist_reference_beam: float = 0.55  # Reference beam factor in the empirical target beam width formula.
-    curvature: float = 0.575  # Scale of quadratic phase.
+    curvature: float = 1500.  # Scale of quadratic phase.
     mask_radii: tuple[float, float, float, float] = (10., 45., 50., 2.)  # Efficiency, ion, smooth, and small radii in short-axis pixels.
     mask_edge: float = 4.  # Full cosine-transition width for smooth mask, in the same units as mask_radii.
     box_half_fraction: float = 0.2  # Box half-width as a fraction of each full grid axis.

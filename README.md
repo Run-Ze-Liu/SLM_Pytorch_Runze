@@ -11,13 +11,22 @@ py -3.11 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install --extra-index-url https://download.pytorch.org/whl/cu130 -e ".[gui,hardware-display]"
 ```
 
-The package pins PyTorch 2.9.1 with CUDA 13.0 (`torch==2.9.1+cu130`). `requirements.txt` lists the same runtime dependencies if a plain requirements file is preferred; use the same `--extra-index-url` option when installing it. The PyTorch wheel supplies its CUDA runtime; a separate CUDA Toolkit is only needed for code that builds against CUDA. Check the installed build and GPU access with:
+The package pins PyTorch 2.12.0 with CUDA 13.0 (`torch==2.12.0+cu130`). NumPy is kept below 2 for the Spinnaker/PySpin camera integration, and OpenCV is kept below 4.12 so that it can use NumPy 1.26. `requirements.txt` lists the same runtime dependencies if a plain requirements file is preferred; use the same `--extra-index-url` option when installing it. The PyTorch wheel supplies its CUDA runtime; a separate CUDA Toolkit is only needed for code that builds against CUDA. Check the installed build and GPU access with:
 
 ```powershell
 & .\.venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
 ```
 
-For a real FLIR camera, install your Spinnaker 3.2 SDK and its **matching Python 3.11 (`cp311`) PySpin wheel** into this environment separately. PySpin is not supplied by this repository. For a real SLM, select its display in **Device Settings**. A 1024×1272 optimization frame is padded with eight zero columns on the right when sent to a 1024×1280 display; saved phase files remain 1024×1272. Other display sizes must match the optimization task's hardware shape. The vendor display DLL is optional.
+For a real FLIR camera, install the Spinnaker 3.2 SDK and the separately supplied `spinnaker_python-3.2.0.57-cp311-cp311-win_amd64.zip`. This ZIP is an archive, not a pip wheel: extract it, then install the matching `cp311` wheel found inside it into this environment. For example, after placing the ZIP in this directory:
+
+```powershell
+Expand-Archive .\spinnaker_python-3.2.0.57-cp311-cp311-win_amd64.zip -DestinationPath .\PySpin
+$pyspinWheel = Get-ChildItem .\PySpin -Recurse -Filter 'spinnaker_python-3.2.0.57-cp311-cp311-win_amd64.whl' | Select-Object -First 1
+if ($null -eq $pyspinWheel) { throw 'Matching PySpin wheel not found in the extracted archive' }
+& .\.venv\Scripts\python.exe -m pip install $pyspinWheel.FullName
+```
+
+PySpin is not supplied by this repository, and the archive contents have not been verified here. For a real SLM, select its display in **Device Settings**. A 1024×1272 optimization frame is padded with eight zero columns on the right when sent to a 1024×1280 display; saved phase files remain 1024×1272. Other display sizes must match the optimization task's hardware shape. The vendor display DLL is optional.
 
 ## Start
 

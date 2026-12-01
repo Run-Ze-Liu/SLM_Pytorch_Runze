@@ -1,0 +1,5 @@
+[console_scripts]
+slm-optimize = start_SLM:main
+
+[gui_scripts]
+slm-gui = GUI.launch_gui:main

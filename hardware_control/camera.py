@@ -9,12 +9,38 @@ from typing import Callable
 import numpy as np
 
 
+def list_cameras() -> tuple[str, ...]:
+    """Enumerate FLIR serial numbers without initializing a camera; release SDK handles."""
+    try:
+        sdk = import_module('PySpin')
+    except (ImportError, OSError) as error:
+        raise RuntimeError('Install the FLIR Spinnaker PySpin package for this Python environment') from error
+    system = sdk.System.GetInstance()
+    try:
+        cameras = system.GetCameras()
+        try:
+            return tuple(str(cameras.GetByIndex(i).TLDevice.DeviceSerialNumber.GetValue())
+                         for i in range(cameras.GetSize()))
+        finally:
+            cameras.Clear()
+    finally:
+        system.ReleaseInstance()
+
+
 def _roi(xoffset, yoffset, width, height):
     """Validate a GenICam ROI in (x offset, y offset, width, height) sensor pixels."""
     values = (xoffset, yoffset, width, height)
     if any(type(value) is not int for value in values) or min(values[:2]) < 0 or min(values[2:]) <= 0:
         raise ValueError('ROI requires nonnegative integer offsets and positive integer dimensions')
     return values
+
+
+def nearest_camera_roi(roi):
+    """Round [x, y, width, height] to the nearest supported pixel increments."""
+    values = _roi(*roi)
+    increments = (4, 2, 4, 2)
+    return tuple(max(step if i >= 2 else 0, ((value + step//2)//step)*step)
+                 for i, (value, step) in enumerate(zip(values, increments)))
 
 
 @dataclass(frozen=True)
@@ -285,7 +311,7 @@ class FlirCamController:
         Move offsets to their minima first so width and height can increase.
         Restore the previous ROI if a later write fails.
         """
-        requested = _roi(xoffset, yoffset, width, height)
+        requested = nearest_camera_roi((xoffset, yoffset, width, height))
         camera = self._require_camera(idle=True)
         names = ('OffsetX', 'OffsetY', 'Width', 'Height')
         nodes = [getattr(camera, name) for name in names]

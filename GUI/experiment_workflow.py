@@ -90,6 +90,24 @@ def _encoded(frames, shape, count):
     return frames
 
 
+def _save_camera_bmp(path, image):
+    """Archive an unaveraged camera frame; pack Mono16 counts losslessly into RGB bytes."""
+    frame = np.asarray(image)
+    if frame.dtype == np.uint8:
+        Image.fromarray(frame).save(path)
+        return 'Mono8'
+    if frame.dtype == np.uint16:
+        # BMP has no portable 16-bit grayscale mode. R and G hold high and low bytes.
+        packed = np.stack((frame >> 8, frame & 255, frame >> 8), axis=-1).astype(np.uint8)
+        Image.fromarray(packed, 'RGB').save(path)
+        return 'Mono16-RG-packed'
+    if np.issubdtype(frame.dtype, np.floating):
+        # Optical simulation has no physical raw counts; retain its exact mean in NPY.
+        Image.fromarray(np.clip(frame, 0, 255).astype(np.uint8)).save(path)
+        return 'simulated-float-preview'
+    raise ValueError(f'Cannot archive {frame.dtype} camera frames as BMP')
+
+
 def load_pattern(path):
     """Read radians from NPY/TXT or encoded grayscale from a BMP/PNG file."""
     path = Path(path)
@@ -570,13 +588,12 @@ class ExperimentWorkflow:
         return simulate(config, phase, correction=noise)[2]
 
     def preview_camera(self, *, task):
-        """Acquire one raw image and leave the camera idle afterward."""
+        """Acquire one raw frame from a connected physical camera, then leave it idle."""
         if self.camera is None or not self.camera.connected:
             raise RuntimeError('Connect the camera first')
+        if getattr(self.camera, 'simulated', False):
+            raise RuntimeError('Camera preview requires a physical camera')
         task.check()
-        if self.uses_optical_camera:
-            source = self.require_measurement_run()
-            self.camera.set_optical_field(self.optical_camera_field(self._measurement_input(), source.config))
         self.camera.start_continue()
         try:
             return self.camera.acquire_continue()
@@ -584,7 +601,7 @@ class ExperimentWorkflow:
             self.camera.stop_continue()
 
     def _capture(self, patterns, settings, directory, task, *, provenance=None, archive_means=False, dwell_s=0.,
-                 optical_field=None, phase_steps=None):
+                 optical_field=None, phase_steps=None, measurement=False):
         """Display and archive each group; mark interrupted captures incomplete."""
         task.check()
         if not (self.camera and self.camera.connected and self.slm and self.slm.connected):
@@ -605,7 +622,10 @@ class ExperimentWorkflow:
                 if isinstance(frame, Path):
                     frame = _encoded(np.load(frame, allow_pickle=False)[None], self.slm.shape, 1)[0]
                 else:
-                    np.save(directory/f'pattern_{i:04}.npy', frame)
+                    if measurement:
+                        Image.fromarray(frame).save(directory/f'pattern_{i:04}.bmp')
+                    else:
+                        np.save(directory/f'pattern_{i:04}.npy', frame)
                 self.slm.display(frame)
                 displayed = monotonic()
                 if self.uses_optical_camera:
@@ -621,10 +641,12 @@ class ExperimentWorkflow:
                 for sample in range(settings.repeats):
                     task.check()
                     result = self.camera.acquire_continue()
-                    path = f'raw_{i:04}_{sample:03}.npy'
-                    np.save(directory/path, result.image)
+                    path = f'raw_{i:04}_{sample:03}.{ "bmp" if measurement else "npy"}'
+                    encoding = _save_camera_bmp(directory/path, result.image) if measurement else None
+                    if not measurement:
+                        np.save(directory/path, result.image)
                     acquired.append(result.image)
-                    metadata.append({**result.metadata, 'file': path})
+                    metadata.append({**result.metadata, 'file': path, **({'bmp_encoding': encoding} if encoding else {})})
                     write_json(directory/'capture.json', index)
                 mean = calculate_average_image(acquired)
                 if archive_means:
@@ -660,7 +682,9 @@ class ExperimentWorkflow:
         provenance = {**(provenance or {}), 'run_id': source.directory.name, 'target_version': source.version,
                       'measurement_id': Path(directory).name, 'stepped_arm': 'signal' if count == 4 else None}
         images, metadata = self._capture(list(zip(roles, frames)), settings, directory, task,
-                                         provenance=provenance)
+                                         provenance=provenance, measurement=True)
+        for i, image in enumerate(images):
+            np.save(Path(directory)/f'mean_{i:04}.npy', image)
         data = MeasurementData(images[0], np.stack(images[1:]) if count == 4 else None, Path(directory).name,
                                source.directory.name, source.version, metadata)
         save_measurement(data, directory)
@@ -720,7 +744,7 @@ class ExperimentWorkflow:
         provenance = {**(provenance or {}), 'run_id': source.directory.name, 'target_version': source.version,
                       'measurement_id': measurement_id, 'reference_arm': 'external', 'stepped_arm': None}
         self._capture([('Signal', frames[0])], settings, root/'intensity', task,
-                      provenance=provenance, archive_means=True, optical_field=optical_field)
+                      provenance=provenance, archive_means=True, optical_field=optical_field, measurement=True)
         self.measurement = load_measurement(root)
         self.measurement_capture_folder = root
         self.pending_interference = root, settings, frames[1:], optical_field
@@ -743,7 +767,7 @@ class ExperimentWorkflow:
         provenance['stepped_arm'] = 'signal'
         images, index = self._capture(list(zip(('I0', 'I120', 'I240'), frames)), settings, directory, task,
                                       provenance=provenance, archive_means=True,
-                                      optical_field=optical_field, phase_steps=(0, 120, 240))
+                                      optical_field=optical_field, phase_steps=(0, 120, 240), measurement=True)
         roi = tuple(signal.metadata['groups'][0]['frames'][0].get('roi') or ())
         if (any(tuple(frame.get('roi') or ()) != roi for group in index['groups'] for frame in group['frames'])
                 or any(np.load(path, mmap_mode='r', allow_pickle=False).shape != signal.intensity.shape

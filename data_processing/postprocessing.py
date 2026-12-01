@@ -256,6 +256,7 @@ def analyze_measurement(data: MeasurementData, config: ProcessingConfig, target=
     from both measured and target fields before computing phase statistics.
     """
     if (not 0 < config.local_intensity_fraction < 1 or config.feedback_half_width < 1
+            or config.phase_feedback_half_width < 1
             or not np.isfinite(config.min_signal) or config.min_signal < 0):
         raise ValueError('invalid local intensity fraction, signal floor, or feedback width')
     intensity = preprocess_image(data.intensity, background=background, roi=config.roi, sigma=config.sigma)
@@ -318,8 +319,11 @@ def analyze_measurement(data: MeasurementData, config: ProcessingConfig, target=
         if intensity[region].shape == (2*config.feedback_half_width,)*2:
             values['mean_intensity'] = float(intensity[region].mean())
         if wrapped is not None:
-            if 'mean_intensity' in values and valid[region].any():
-                values['feedback_phase'] = float(np.nanmean(unwrap_phase(wrapped[region], valid[region])))
+            phase_region = _center_window(beam.center, config.phase_feedback_half_width, intensity.shape)
+            if (intensity[phase_region].shape == (2*config.phase_feedback_half_width,)*2
+                    and valid[phase_region].any()):
+                values['feedback_phase'] = float(np.nanmean(
+                    unwrap_phase(wrapped[phase_region], valid[phase_region])))
             wy = beam.waist_px[0]  # Offline local statistics use wy for both ROI axes.
             local = tuple(slice(max(0, int(c-wy)), min(n, int(c+wy)))
                           for c, n in zip(beam.center, intensity.shape))

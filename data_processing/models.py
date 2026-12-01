@@ -19,7 +19,8 @@ class ProcessingConfig:
     min_modulation: float = 0.  # No experimental rejection threshold assumed.
     min_signal: float = 0.  # Minimum linear signal for usable phase.
     local_intensity_fraction: float = .6  # Legacy offline local circular statistics.
-    feedback_half_width: int = 10  # Legacy GUI uses a 20×20 camera pixel window.
+    feedback_half_width: int = 10  # Amplitude feedback keeps the 20×20 camera pixel window.
+    phase_feedback_half_width: int = 2  # Phase feedback uses a 4×4 window at the fitted center.
     grid_shape: tuple[int, int] | None = None
     segmentation: dict = field(default_factory=dict)  # Overrides for segment_beam_array.
 
