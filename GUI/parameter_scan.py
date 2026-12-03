@@ -2,18 +2,20 @@
 
 from collections import Counter
 import csv
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
+from hashlib import sha256
 from shutil import copyfile
 from statistics import median
 from time import time_ns
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import numpy as np
 from matplotlib import colormaps
 from PIL import Image
 
+from hardware_control.slm import SLM_ACTIVE_SHAPE, SLM_DISPLAY_SHAPE
 from slm_optimization.config import RunConfig, load_preset, validate_config
 from slm_optimization.interfaces import CorrectionData, validate_corrections
 from slm_optimization.optics import _spot_layout
@@ -178,7 +180,7 @@ def generate_scan(kind, points, *, task, root=SCAN_ROOT, inputs=None, base_confi
     exports.mkdir()
     initial = points[0]
     manifest = {'schema': 1, 'kind': kind, 'created_at': started.isoformat(timespec='seconds'),
-                'status': 'generating', 'inputs': inputs or {},
+                'status': 'generating', 'inputs': inputs or {}, 'minimal_output': True,
                 'base_config': (base_config or initial.config).snapshot(), 'zernike': zernike,
                 'peak_normalization': 'full FFT power', 'steps': [
                     {'step': k, 'request': point.request, 'generation_status': 'pending', 'acquired': False}
@@ -204,7 +206,7 @@ def generate_scan(kind, points, *, task, root=SCAN_ROOT, inputs=None, base_confi
                 task.progress(k, len(points), f'Point {k+1}/{len(points)} · iteration {iteration}/{cfg.max_steps}')
 
             run = run_once(cfg, corrections=corrections, observer=observe, cancel_check=task.check,
-                           run_name='optimization')
+                           run_name='optimization', compact=True)
             archive = exports/f'step_{k}.npy'
             copyfile(run.run_dir/'phase_export.npy', archive)
             metrics, beams = _beam_peaks(run, cfg)
@@ -299,7 +301,8 @@ def describe_scan_point(entry):
 
 def _intensity_png(mean_path):
     """Render an intensity image while keeping the numerical mean in its original NPY."""
-    image = np.load(mean_path, allow_pickle=False, mmap_mode='r')
+    image = (mean_path if isinstance(mean_path, np.ndarray)
+             else np.load(mean_path, allow_pickle=False, mmap_mode='r'))
     peak = float(np.max(image, initial=0.))
     if not np.isfinite(peak):
         raise ValueError('The scan image contains non-finite intensity')
@@ -307,15 +310,16 @@ def _intensity_png(mean_path):
     return Image.fromarray(np.rint(scaled).astype(np.uint8)), peak
 
 
-def scan_capture_previews(folder, manifest, *, task):
+def scan_capture_previews(folder, manifest, *, task, playback_id=None):
     """Read one thumbnail for the latest completed intensity acquisition per scan point."""
     previews = []
-    count = sum(entry['acquired'] for entry in manifest['steps'])
+    count = sum(scan_point_acquired(entry, playback_id) for entry in manifest['steps'])
     size = (1000, 800) if count <= 4 else (600, 480) if count <= 16 else (360, 280)
     for entry in manifest['steps']:
         task.check()
         for attempt in reversed(entry.get('playback', ())):
-            if attempt['status'] != 'complete' or not attempt.get('capture_settings'):
+            if (attempt['status'] != 'complete' or not attempt.get('capture_settings')
+                    or (playback_id is not None and attempt.get('playback_id') != playback_id)):
                 continue
             directory = Path(folder)/attempt['path']
             png, mean = directory/'intensity.png', directory/'mean_0000.npy'
@@ -335,8 +339,108 @@ def scan_capture_previews(folder, manifest, *, task):
     return previews
 
 
+def scan_point_acquired(entry, playback_id):
+    """Determine progress for one playback, independently of earlier sessions."""
+    if playback_id is None:
+        return entry['acquired']
+    return any(attempt.get('playback_id') == playback_id and attempt['status'] == 'complete'
+               and attempt.get('capture_settings') for attempt in entry.get('playback', ()))
+
+
+def _scan_display_frame(workflow, root, manifest, entry, lut):
+    """Apply the same capture correction and LUT for live and offline playback."""
+    config = load_preset(_scan_file(root, entry['config']))
+    config = replace(config, preset_dir=manifest['base_config']['preset_dir'])
+    phase, _ = load_exported_phase(_scan_file(root, entry['phase']))
+    phase = workflow.correct_capture_phase(_radians(phase, config.hardware_shape), config)
+    return config, phase, _encode_phase(phase, config, lut)
+
+
+def _save_scan_bmp(directory, index, frame, display_shape):
+    """Archive the encoded zero-degree pattern in the output raster."""
+    if frame.shape == SLM_ACTIVE_SHAPE and display_shape == SLM_DISPLAY_SHAPE:
+        frame = np.pad(frame, ((0, 0), (0, SLM_DISPLAY_SHAPE[1]-SLM_ACTIVE_SHAPE[1])))
+    directory.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(frame).save(directory/f'step_{index:04d}.bmp')
+
+
+def export_scan_patterns(workflow, folder, *, task):
+    """Prepare all ready zero-degree patterns without opening hardware."""
+    root = Path(folder).resolve()
+    manifest = load_scan(root)
+    lut = np.load(_scan_file(root, manifest['lut']), allow_pickle=False) if manifest.get('lut') else None
+    directory = create_task_directory(root/'pattern_exports', 'patterns_'+uuid4().hex[:8], timestamp=False)
+    for entry in manifest['steps']:
+        task.check()
+        if entry['generation_status'] == 'ready':
+            _, _, frame = _scan_display_frame(workflow, root, manifest, entry, lut)
+            _save_scan_bmp(directory, entry['step'], frame, SLM_DISPLAY_SHAPE)
+    return directory
+
+
+@dataclass
+class ScanMeasurementBuffer:
+    """Completed scan points retained in memory until a named archive is saved."""
+
+    folder: Path
+    settings: dict = field(default_factory=dict)
+    points: dict = field(default_factory=dict)
+    saved_count: int = 0
+
+    def previews(self):
+        """Render the completed points using the same intensity scale as playback."""
+        count = len(self.points)
+        size = (1000, 800) if count <= 4 else (600, 480) if count <= 16 else (360, 280)
+        previews = []
+        for index, (_, _, _, mean, _) in sorted(self.points.items()):
+            image, peak = _intensity_png(mean)
+            image.thumbnail(size, Image.Resampling.BOX)
+            previews.append((index, None, np.array(image), peak))
+        return previews
+
+    def save(self, name, *, task):
+        """Write the completed points without modifying the generating scan manifest."""
+        if not self.points:
+            raise ValueError('Capture at least one scan point before saving')
+        task.check()
+        output = create_task_directory(self.folder/'measurements', name, timestamp=False)
+        summary = {'scan': self.folder.name, 'complete': False, 'steps': [], **self.settings}
+        write_json(output/'measurement.json', summary)
+        for index, (frame, shape, raw, mean, log) in sorted(self.points.items()):
+            task.check()
+            attempt = output/f'step_{index}'/'image'
+            attempt.mkdir(parents=True)
+            _save_scan_bmp(output/'SLM_bmp_0deg', index, frame, shape)
+            for image, meta in zip(raw, log['groups'][0]['frames'], strict=True):
+                np.save(attempt/meta['file'], image, allow_pickle=False)
+            np.save(attempt/'mean_0000.npy', mean, allow_pickle=False)
+            write_json(attempt/'capture.json', log)
+            image, peak = _intensity_png(mean)
+            image.save(attempt/'intensity.png')
+            image.putpalette(colormaps['viridis'](np.arange(256), bytes=True)[:, :3].ravel())
+            overview = output/'intensity_images'
+            overview.mkdir(exist_ok=True)
+            image.save(overview/f'step_{index:04d}.png')
+            summary['steps'].append({'step': index, 'path': attempt.relative_to(output).as_posix(),
+                                     'intensity_peak': peak})
+        summary['complete'] = True
+        write_json(output/'measurement.json', summary)
+        self.saved_count = len(self.points)
+        return output
+
+
+def _check_camera_profile(session, log):
+    """Keep camera settings consistent within one scan measurement."""
+    for raw in log['groups'][0]['frames']:
+        profile = {key: raw.get(key) for key in ('serial', 'pixel_format', 'exposure_us', 'gain_db', 'roi')}
+        if profile['roi'] is not None:
+            profile['roi'] = list(profile['roi'])
+        if profile != session.setdefault('camera_profile', profile):
+            raise ValueError('Camera settings changed. Clear Measurement and reopen the scan.')
+
+
 def play_scan(workflow, folder, indices, *, task, dwell_s=0., capture=None, input_intensity=None, playback_id=None,
-              output_folder=None):
+              output_folder=None, buffer=None):
     """Display ready phases in order, optionally archiving intensity-only captures."""
     if not np.isfinite(dwell_s) or dwell_s < 0:
         raise ValueError('Dwell must be finite and nonnegative')
@@ -351,6 +455,21 @@ def play_scan(workflow, folder, indices, *, task, dwell_s=0., capture=None, inpu
         raise ValueError('Scan capture directory lies outside the chosen output folder')
     manifest = load_scan(root)
     lut = np.load(_scan_file(root, manifest['lut']), allow_pickle=False) if manifest.get('lut') else None
+    session = manifest
+    if buffer is not None:
+        if capture is None or buffer.folder.resolve() != root:
+            raise ValueError('The scan buffer requires matching capture settings and scan folder')
+        session = buffer.settings
+    elif playback_id is not None:
+        playback_id = str(UUID(playback_id).hex)
+        capture_root = capture_root/'measurements'/f'playback_{playback_id}'
+        session = manifest.setdefault('measurement_sessions', {}).setdefault(playback_id, {})
+    if buffer is not None or playback_id is not None:
+        correction = workflow.slm_calibration
+        settings = {'capture': None if capture is None else vars(capture),
+                    'slm_correction': None if correction is None else sha256(correction.tobytes()).hexdigest()}
+        if settings != session.setdefault('settings', settings):
+            raise ValueError('Capture settings or SLM correction changed. Clear Measurement and reopen the scan.')
     for number, index in enumerate(indices):
         task.check()
         if not 0 <= index < len(manifest['steps']):
@@ -358,13 +477,12 @@ def play_scan(workflow, folder, indices, *, task, dwell_s=0., capture=None, inpu
         entry = manifest['steps'][index]
         if entry['generation_status'] != 'ready':
             raise ValueError(f'Scan step {index} is not ready')
-        cfg = load_preset(_scan_file(root, entry['config']))
-        cfg = replace(cfg, preset_dir=manifest['base_config']['preset_dir'])
+        cfg, phase, frame = _scan_display_frame(workflow, root, manifest, entry, lut)
         if tuple(workflow.slm.shape) != cfg.hardware_shape:
             raise ValueError('The connected SLM does not match the saved phase raster')
-        phase, _ = load_exported_phase(_scan_file(root, entry['phase']))
-        phase = workflow.correct_capture_phase(_radians(phase, cfg.hardware_shape), cfg)
-        frame = _encode_phase(phase, cfg, lut)
+        device = getattr(workflow.slm, 'device', workflow.slm)
+        monitor = getattr(device, 'monitor', None)
+        display_shape = (monitor.height, monitor.width) if monitor is not None else None
         attempt = capture_root/f'step_{index}'/'image'/f'playback_{uuid4().hex[:8]}'
         if not attempt.resolve().is_relative_to(capture_root):
             raise ValueError('Playback output directory lies outside the scan capture folder')
@@ -377,11 +495,22 @@ def play_scan(workflow, folder, indices, *, task, dwell_s=0., capture=None, inpu
                       'capture_settings': None if capture is None else {
                           'repeats': capture.repeats, 'settle_s': capture.settle_s,
                           'discard_frames': capture.discard_frames}}
+        if buffer is not None:
+            task.progress(number, len(indices), f'Playing scan {describe_scan_point(entry)}')
+            raw = []
+            means, log = workflow._capture([(f'Step {index}', frame)], capture, None, task,
+                                           provenance=provenance, dwell_s=dwell_s, buffered_frames=raw,
+                                           optical_field=workflow.optical_camera_field(phase, cfg))
+            _check_camera_profile(session, log)
+            buffer.points[index] = frame, display_shape, raw[0], means[0], log
+            task.progress(number+1, len(indices), f'Played scan step {index}')
+            continue
         archive = attempt.relative_to(root) if attempt.is_relative_to(root) else attempt
         playback = {'path': archive.as_posix(), 'status': 'running', **provenance}
         entry.setdefault('playback', []).append(playback)
         _save_manifest(root, manifest)
         try:
+            _save_scan_bmp(capture_root/'SLM_bmp_0deg', index, frame, display_shape)
             task.progress(number, len(indices), f'Playing scan {describe_scan_point(entry)}')
             if capture is None:
                 attempt.mkdir(parents=True)
@@ -392,24 +521,20 @@ def play_scan(workflow, folder, indices, *, task, dwell_s=0., capture=None, inpu
                 images, log = workflow._capture([(f'Step {index}', frame)], capture, attempt, task,
                                                 provenance=provenance, archive_means=True, dwell_s=dwell_s,
                                                 optical_field=workflow.optical_camera_field(phase, cfg))
-                for raw in log['groups'][0]['frames']:
-                    profile = {key: raw.get(key) for key in ('serial', 'pixel_format', 'exposure_us', 'gain_db', 'roi')}
-                    if profile['roi'] is not None:
-                        profile['roi'] = list(profile['roi'])
-                    if profile != manifest.setdefault('camera_profile', profile):
-                        raise ValueError('Camera exposure, gain, ROI or device changed during the scan')
+                _check_camera_profile(session, log)
                 image, peak = _intensity_png(images[0])
                 image.save(attempt/'intensity.png')
                 image.putpalette(colormaps['viridis'](np.arange(256), bytes=True)[:, :3].ravel())
-                overview = (root/'intensity_images').resolve()
-                if not overview.is_relative_to(root):
+                overview = ((root if playback_id is None else capture_root)/'intensity_images').resolve()
+                if not overview.is_relative_to(root if playback_id is None else capture_root):
                     raise ValueError('Scan intensity directory lies outside the scan folder')
-                overview.mkdir(exist_ok=True)
+                overview.mkdir(parents=True, exist_ok=True)
                 pending_image = overview/f'.{attempt.name}.png'
                 image.save(pending_image)
                 pending_image.replace(overview/f'step_{index:04d}.png')
                 playback['intensity_peak'] = peak
-                entry['acquired'] = True
+                if playback_id is None:
+                    entry['acquired'] = True
             playback['status'] = 'complete'
         except Exception as error:
             playback['status'] = 'cancelled' if isinstance(error, TaskCancelled) else 'failed'

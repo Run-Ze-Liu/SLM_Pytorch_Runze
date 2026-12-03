@@ -1,5 +1,6 @@
 """Coordinate optimization, hardware acquisition and manual measurement feedback."""
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
 import json
 from pathlib import Path
 from shutil import copy2, copytree
@@ -401,7 +402,8 @@ def _evaluation_config(config):
     if target is None:
         return None
     if not isinstance(target, dict) or target.get('geometry') != evaluation_target_from(config)['geometry']:
-        raise ValueError('Target geometry changed. Use Set as evaluation target to establish a new baseline.')
+        raise ValueError('Target geometry differs from the saved evaluation baseline. '
+                         'Load a standard preset and configure a new optimization for the new geometry.')
     corrections = target.get('corrections')
     if not isinstance(corrections, dict) or corrections.keys() - set(_TARGET_CORRECTIONS):
         raise ValueError('Invalid evaluation target corrections')
@@ -442,7 +444,7 @@ class ExperimentWorkflow:
         self.camera, self.slm = camera, slm
         self.run = self.config = self.corrections = None
         self.measurement_run = self.measurement = self.analysis = self.scan = None
-        self.pending_interference = None
+        self._capture_signature = None
         self.measurement_transform = None
         self.measurement_capture_folder = None
         self._measurement_workspace = None
@@ -452,7 +454,7 @@ class ExperimentWorkflow:
 
     def clear_measurement(self):
         """Release the current result and any temporary camera files owned by this session."""
-        self.measurement = self.analysis = self.pending_interference = self.measurement_transform = None
+        self.measurement = self.analysis = self._capture_signature = self.measurement_transform = None
         self.measurement_capture_folder = None
         if self._measurement_workspace is not None:
             self._measurement_workspace.cleanup()
@@ -480,14 +482,14 @@ class ExperimentWorkflow:
         phase = np.where(abs(patch) > 0, np.angle(patch), np.nan)
         return abs(patch), phase, (lo[1]-.5, hi[1]-.5, hi[0]-.5, lo[0]-.5)
 
-    def optimize(self, config, *, task_name=None, zernike=(), aperture_radius=None, curvature_source=None, task):
+    def optimize(self, config, *, task_name=None, zernike=(), aperture_radius=None, curvature_source=None, compact=False, task):
         """Optimize and archive a working target with its fixed measurement baseline."""
         task.check()
         evaluation = _evaluation_config(config)
         data = self.optimization_corrections(config)
         desired_data = data if evaluation is None else load_corrections(evaluation)
         desired = None
-        if evaluation is not None and (evaluation.curvature != config.curvature
+        if not compact and evaluation is not None and (evaluation.curvature != config.curvature
                                        or not _same_target_corrections(data, desired_data)):
             desired = build_problem(evaluation, corrections=desired_data).target
         if zernike:
@@ -499,7 +501,7 @@ class ExperimentWorkflow:
             task.check()
             task.progress(step, config.max_steps, f'Loss {losses["total"]:.5g}')
 
-        result = run_once(config, corrections=data, observer=observe, cancel_check=task.check, task_name=task_name)
+        result = run_once(config, corrections=data, observer=observe, cancel_check=task.check, task_name=task_name, compact=compact)
         metadata = {'run_id': result.run_dir.name, 'target_version': uuid4().hex,
                     'zernike': zernike,
                     'zernike_radius_px': (aperture_radius or config.crop_size/2) if zernike else None}
@@ -507,7 +509,8 @@ class ExperimentWorkflow:
             metadata['curvature_calibration_source'] = curvature_source
         try:
             if desired is not None:
-                np.save(result.run_dir/'evaluation_field.npy', desired, allow_pickle=False)
+                np.save(result.run_dir/'evaluation_field.npy', desired.astype(np.complex64, copy=False),
+                        allow_pickle=False)
             config = replace(config, preset_dir=str(result.run_dir),
                              corrections=_archive_correction_sources(config, result.run_dir, effective=data),
                              evaluation_target=_archive_evaluation_target(
@@ -601,7 +604,7 @@ class ExperimentWorkflow:
             self.camera.stop_continue()
 
     def _capture(self, patterns, settings, directory, task, *, provenance=None, archive_means=False, dwell_s=0.,
-                 optical_field=None, phase_steps=None, measurement=False):
+                 optical_field=None, phase_steps=None, measurement=False, buffered_frames=None):
         """Display and archive each group; mark interrupted captures incomplete."""
         task.check()
         if not (self.camera and self.camera.connected and self.slm and self.slm.connected):
@@ -610,10 +613,12 @@ class ExperimentWorkflow:
             raise RuntimeError('Use a matching real or simulated camera and SLM')
         if self.uses_optical_camera and optical_field is None:
             raise RuntimeError('This capture needs a Camera replay NPY. Optical simulation supports Measurement and parameter scans.')
-        directory = Path(directory)
-        directory.mkdir(parents=True, exist_ok=False)
+        if buffered_frames is None:
+            directory = Path(directory)
+            directory.mkdir(parents=True, exist_ok=False)
         index = {**(provenance or {}), 'complete': False, 'simulated': self.camera.simulated, 'groups': []}
-        write_json(directory/'capture.json', index)
+        if buffered_frames is None:
+            write_json(directory/'capture.json', index)
         images = []
         try:
             self.camera.start_continue()
@@ -621,7 +626,7 @@ class ExperimentWorkflow:
                 task.check()
                 if isinstance(frame, Path):
                     frame = _encoded(np.load(frame, allow_pickle=False)[None], self.slm.shape, 1)[0]
-                else:
+                elif buffered_frames is None:
                     if measurement:
                         Image.fromarray(frame).save(directory/f'pattern_{i:04}.bmp')
                     else:
@@ -642,14 +647,20 @@ class ExperimentWorkflow:
                     task.check()
                     result = self.camera.acquire_continue()
                     path = f'raw_{i:04}_{sample:03}.{ "bmp" if measurement else "npy"}'
-                    encoding = _save_camera_bmp(directory/path, result.image) if measurement else None
-                    if not measurement:
+                    encoding = (_save_camera_bmp(directory/path, result.image)
+                                if buffered_frames is None and measurement else None)
+                    if buffered_frames is None and not measurement:
                         np.save(directory/path, result.image)
                     acquired.append(result.image)
                     metadata.append({**result.metadata, 'file': path, **({'bmp_encoding': encoding} if encoding else {})})
-                    write_json(directory/'capture.json', index)
+                    if buffered_frames is None:
+                        write_json(directory/'capture.json', index)
                 mean = calculate_average_image(acquired)
-                if archive_means:
+                if buffered_frames is not None:
+                    buffered_frames.append(acquired)
+                    images.append(mean)
+                    group['mean'] = f'mean_{i:04}.npy'
+                elif archive_means:
                     path = directory/f'mean_{i:04}.npy'
                     np.save(path, mean)
                     group['mean'] = path.name
@@ -664,7 +675,8 @@ class ExperimentWorkflow:
         finally:
             self.camera.stop_continue()
         index['complete'] = True
-        write_json(directory/'capture.json', index)
+        if buffered_frames is None:
+            write_json(directory/'capture.json', index)
         return images, index
 
     def capture_measurement(self, frames, settings, directory, *, task, provenance=None):
@@ -678,7 +690,7 @@ class ExperimentWorkflow:
         frames = _encoded(frames, self.slm.shape, count)
         roles = ('Signal', 'I0', 'I120', 'I240')[:count]
         self.measurement = self.analysis = None
-        self.pending_interference = None
+        self._capture_signature = None
         provenance = {**(provenance or {}), 'run_id': source.directory.name, 'target_version': source.version,
                       'measurement_id': Path(directory).name, 'stepped_arm': 'signal' if count == 4 else None}
         images, metadata = self._capture(list(zip(roles, frames)), settings, directory, task,
@@ -724,58 +736,64 @@ class ExperimentWorkflow:
             _encode_phase(phase+np.deg2rad(angle), config, lut) for angle in (120, 240))])
 
     def capture_signal(self, settings, directory=None, *, task, provenance=None):
-        """Capture with the reference blocked and freeze patterns for the second stage."""
+        """Capture the signal with the external reference blocked."""
+        return self._capture_measurement_group('intensity', settings, directory, task, provenance)
+
+    def capture_interference(self, settings=None, *, task, provenance=None):
+        """Capture the three phase frames with the external reference unblocked."""
+        if settings is None:
+            settings = self._capture_signature[0] if self._capture_signature else CaptureSettings()
+        return self._capture_measurement_group('phase', settings, None, task, provenance)
+
+    def _capture_measurement_group(self, group, settings, directory, task, provenance):
+        """Freeze common inputs across both groups and publish each completed capture."""
         task.check()
         source = self.require_measurement_run()
         if self.slm is None:
             raise RuntimeError('Connect the SLM before acquiring a measurement')
         phase = self._measurement_input()
-        frames = self._encode_measurement_patterns(phase, source, True)
-        frames = _encoded(frames, self.slm.shape, 4)
-        optical_field = self.optical_camera_field(phase, source.config)
-        self.clear_measurement()
-        if directory is None:
-            self._measurement_workspace = TemporaryDirectory(prefix='slm_')
-            directory = self._measurement_workspace.name
-            measurement_id = uuid4().hex
+        frames = _encoded(self._encode_measurement_patterns(phase, source, True), self.slm.shape, 4)
+        signature = (settings, sha256(phase.tobytes()).hexdigest(), sha256(frames.tobytes()).hexdigest())
+        other = 'phase' if group == 'intensity' else 'intensity'
+        root = self.measurement_capture_folder
+        joining = (directory is None and self._capture_signature is not None and root is not None
+                   and not (root/group).exists() and (root/other).is_dir())
+        if joining:
+            if signature != self._capture_signature:
+                raise ValueError('Use the same capture settings and SLM correction for both measurements.')
+            measurement_id = self.measurement.measurement_id
         else:
-            measurement_id = Path(directory).resolve().name
-        root = Path(directory).resolve()
+            self.clear_measurement()
+            if directory is None:
+                self._measurement_workspace = TemporaryDirectory(prefix='slm_')
+                directory = self._measurement_workspace.name
+                measurement_id = uuid4().hex
+            else:
+                measurement_id = Path(directory).resolve().name
+            root = Path(directory).resolve()
+        stepped = group == 'phase'
+        patterns = list(zip(('I0', 'I120', 'I240'), frames[1:])) if stepped else [('Signal', frames[0])]
         provenance = {**(provenance or {}), 'run_id': source.directory.name, 'target_version': source.version,
-                      'measurement_id': measurement_id, 'reference_arm': 'external', 'stepped_arm': None}
-        self._capture([('Signal', frames[0])], settings, root/'intensity', task,
-                      provenance=provenance, archive_means=True, optical_field=optical_field, measurement=True)
+                      'measurement_id': measurement_id, 'reference_arm': 'external',
+                      'stepped_arm': 'signal' if stepped else None, 'capture_settings': asdict(settings),
+                      'phase_sha256': signature[1]}
+        attempt = root/f'{group}_attempt_{uuid4().hex[:8]}'
+        _, index = self._capture(patterns, settings, attempt, task, provenance=provenance, archive_means=True,
+                                 optical_field=self.optical_camera_field(phase, source.config),
+                                 phase_steps=(0, 120, 240) if stepped else None, measurement=True)
+        if joining:
+            first = self.measurement.metadata['groups'][0]['frames'][0]
+            keys = ('serial', 'pixel_format', 'exposure_us', 'gain_db')
+            if any(any(frame.get(k) != first.get(k) for k in keys)
+                   or tuple(frame.get('roi') or ()) != tuple(first.get('roi') or ())
+                   or tuple(frame.get('optical_sensor_shape') or ()) != tuple(first.get('optical_sensor_shape') or ())
+                   for item in index['groups'] for frame in item['frames']):
+                raise ValueError('Both captures must use the same camera ROI, exposure, gain, and pixel format.')
+        attempt.rename(root/group)
         self.measurement = load_measurement(root)
         self.measurement_capture_folder = root
-        self.pending_interference = root, settings, frames[1:], optical_field
-        return self.measurement
-
-    def capture_interference(self, *, task):
-        """Complete the same measurement with the external reference unblocked."""
-        signal = self.measurement
-        source = self.measurement_run
-        if (self.pending_interference is None or signal is None or source is None
-                or signal.run_id != source.directory.name or signal.target_version != source.version):
-            raise RuntimeError('Capture Signal with the reference blocked first')
-        root, settings, frames, optical_field = self.pending_interference
-        if self.slm is None:
-            raise RuntimeError('Connect the SLM before acquiring a measurement')
-        frames = _encoded(frames, self.slm.shape, 3)
-        directory = root/f'phase_attempt_{uuid4().hex[:8]}'
-        provenance = {key: signal.metadata[key] for key in ('run_id', 'target_version', 'measurement_id',
-                                                           'reference_arm')}
-        provenance['stepped_arm'] = 'signal'
-        images, index = self._capture(list(zip(('I0', 'I120', 'I240'), frames)), settings, directory, task,
-                                      provenance=provenance, archive_means=True,
-                                      optical_field=optical_field, phase_steps=(0, 120, 240), measurement=True)
-        roi = tuple(signal.metadata['groups'][0]['frames'][0].get('roi') or ())
-        if (any(tuple(frame.get('roi') or ()) != roi for group in index['groups'] for frame in group['frames'])
-                or any(np.load(path, mmap_mode='r', allow_pickle=False).shape != signal.intensity.shape
-                       for path in images)):
-            raise ValueError('Signal and interference frames must use the same camera ROI')
-        directory.rename(root/'phase')
-        self.measurement = load_measurement(root)
-        self.analysis = self.pending_interference = None
+        self._capture_signature = signature
+        self.analysis = self.measurement_transform = None
         return self.measurement
 
     def make_measurement_patterns(self, base_phase, signal_mask):
@@ -795,19 +813,27 @@ class ExperimentWorkflow:
         signal_frame = _encode_phase(signal, source.config, source.corrections.lut)
         return np.stack([signal_frame, *shifted])
 
+    def open_measurement_folder(self, directory, *, task):
+        """Restore a full or partial archive without analyzing it."""
+        task.check()
+        directory = Path(directory).resolve()
+        data = load_measurement(directory)
+        capture_folder = (directory/data.metadata.get('capture_subdirectory', '')).resolve()
+        if not capture_folder.is_relative_to(directory):
+            raise ValueError('The raw capture path lies outside the selected measurement directory')
+        if self.measurement_capture_folder != capture_folder:
+            self.clear_measurement()
+        self.measurement = data
+        self.measurement_capture_folder = capture_folder
+        return data
+
     def analyze_measurement_folder(self, directory, match_radius, *, curvature=None, task):
-        """Analyze the active capture or load the selected camera archive first."""
+        """Evaluate a complete acquisition using its intensity and phase frames."""
         task.check()
         if directory is not None:
-            directory = Path(directory).resolve()
-            data = load_measurement(directory)
-            capture_folder = (directory/data.metadata.get('capture_subdirectory', '')).resolve()
-            if not capture_folder.is_relative_to(directory):
-                raise ValueError('The raw capture path lies outside the selected measurement directory')
-            if self.measurement_capture_folder != directory:
-                self.clear_measurement()
-            self.measurement = data
-            self.measurement_capture_folder = capture_folder
+            self.open_measurement_folder(directory, task=task)
+        if self.measurement is None or self.measurement.intensity is None or self.measurement.phase_frames is None:
+            raise ValueError('Capture both intensity and phase frames before analyzing.')
         return self.analyze_current_measurement(match_radius, curvature=curvature, task=task)
 
     def analyze(self, config: ProcessingConfig, *, target=None, masks=None, working_target=None,
@@ -982,7 +1008,7 @@ class ExperimentWorkflow:
         output = Path(directory).resolve()
         data = self.measurement
         source = self.measurement_capture_folder
-        if source is not None and source != output and (source/'intensity').is_dir():
+        if source is not None and source != output and any((source/group).is_dir() for group in ('intensity', 'phase')):
             raw_archive = Path('capture')
             destination = (output/raw_archive).resolve()
             if not destination.is_relative_to(output) or destination.is_relative_to(source) or source.is_relative_to(destination):

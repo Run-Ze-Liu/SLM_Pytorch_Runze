@@ -21,18 +21,18 @@ from slm_optimization.config import RunConfig, load_preset, validate_config
 from slm_optimization.interfaces import load_corrections
 from slm_optimization.optics import _curvature_phase, _spot_layout, steering_frequency
 from slm_optimization.result_paths import CALIBRATION_ROOT, OPTIMIZATION_ROOT, SCAN_ROOT, validate_task_name
-from slm_optimization.workflow import _encode_phase, load_exported_phase
+from slm_optimization.workflow import _encode_phase, _reconstruct_exported_field, load_exported_phase
 from .calibration_workflow import (ANGLES, analyze_calibration, block_camera_center, block_grid,
                                    block_steering_slope, capture_calibration,
                                    captured_means, manual_block_grid,
                                    prepare_calibration, reference_grid)
-from .experiment_workflow import (CaptureSettings, _radians, analytic_pattern, evaluation_target_from,
+from .experiment_workflow import (CaptureSettings, _radians, analytic_pattern,
                                   load_npz, load_pattern, read_settings, resolved_correction_sources,
                                   simulate, simulation_amplitude,
                                   simulation_beam_metrics, simulation_phase, simulation_region, write_json,
                                   zernike_phase)
-from .parameter_scan import (build_scan_points, describe_scan_point, generate_scan,
-                             load_scan, play_scan, scan_capture_previews, scan_phase_config)
+from .parameter_scan import (ScanMeasurementBuffer, build_scan_points, describe_scan_point, export_scan_patterns, generate_scan,
+                             load_scan, play_scan, scan_phase_config)
 
 
 UI_FONT_PT = 12
@@ -405,10 +405,9 @@ class MainWindow(W.QMainWindow):
 
     def _save_defaults(self):
         """Remember visible numerical inputs without changing any experiment preset."""
-        if self.simulated:
-            return
         values = {
             'base_config': self._base_config.snapshot(),
+            'zernike': self._zernike,
             'target_fields': {key: entry.text() for key, entry in self.target_fields.items()},
             'target_vectors': {key: entry.text() for key, entry in self.target_vectors.items()},
             'target_mode': self.target_mode.currentText(),
@@ -430,26 +429,29 @@ class MainWindow(W.QMainWindow):
             'cal_analysis_options': self.cal_analysis_options.isChecked(),
         }
         settings = self._user_settings()
-        settings.setValue('controls', json.dumps(values, default=str))
+        settings.setValue('simulated_controls' if self.simulated else 'controls', json.dumps(values, default=str))
         settings.sync()
 
     def _restore_defaults(self):
         """Restore the last edited controls, leaving a fresh install's defaults visible."""
-        if self.simulated:
-            return
         settings = self._user_settings()
+        if not self.simulated:
+            try:
+                devices = json.loads(settings.value('devices', '{}'))
+                self.camera_config = CameraConfig(**devices.get('camera', asdict(self.camera_config)))
+                self.slm_config = SLMConfig(**devices.get('slm', asdict(self.slm_config)))
+            except (TypeError, ValueError):
+                pass  # Device preferences are independent of the Optimize controls.
         try:
-            devices = json.loads(settings.value('devices', '{}'))
-            self.camera_config = CameraConfig(**devices.get('camera', asdict(self.camera_config)))
-            self.slm_config = SLMConfig(**devices.get('slm', asdict(self.slm_config)))
-            values = json.loads(settings.value('controls', '{}'))
+            values = json.loads(settings.value('simulated_controls' if self.simulated else 'controls', '{}'))
             if 'base_config' in values:
                 base = values['base_config']
                 for key in ('hardware_shape', 'pixel_pitch_m', 'array_shape', 'mask_radii',
-                            'steering_deg', 'phase_offsets_deg'):
-                    if key in base:
+                            'steering_deg', 'phase_offsets_deg', 'output_spacing_m', 'hg_order'):
+                    if base.get(key) is not None:
                         base[key] = tuple(base[key])
                 self._set_config(RunConfig(**base))
+            self._load_gui_options(values)
             for key, value in values.get('target_fields', {}).items():
                 if key in self.target_fields:
                     self.target_fields[key].setText(value)
@@ -484,8 +486,6 @@ class MainWindow(W.QMainWindow):
 
     def _track_defaults(self):
         """Save edits on focus change and after choosing a different mode."""
-        if self.simulated:
-            return
         fields = [*self.target_fields.values(), *self.target_vectors.values(),
                   self.optimization_name, self.output, *self._simulation_fields().values(),
                   self.sim_curvature, self.pattern_args, self.sim_correction_file]
@@ -601,6 +601,11 @@ class MainWindow(W.QMainWindow):
         run_settings.addLayout(limits)
         self.optimization_name = self._line(name_fields, 'Task name')
         self.output = self._path(paths, 'Results folder', directory=True)
+        self.compact_results = W.QCheckBox('Minimal output')
+        self.compact_results.setChecked(True)
+        self.compact_results.setToolTip('Save only files needed to load the run and use it in Measurement.')
+        run_settings.addWidget(self.compact_results)
+        self._controls.append(self.compact_results)
         max_steps = self._line(limits, TARGET_FIELDS['max_steps'])
         max_steps.setMaximumWidth(110)
         geometry, mode, vectors = self._forms(panel, 3, stretches=(3, 2, 4))
@@ -642,8 +647,6 @@ class MainWindow(W.QMainWindow):
             lambda name: self.target_fields['hg_order'].setEnabled(name == 'hg'))
         actions = self._row(panel)
         self._button('Preview Target', self._preview_target, actions).setObjectName('previewTarget')
-        self._button('Set as evaluation target', self._set_evaluation_target, actions).setToolTip(
-            'Use the current array and offsets as the desired target for subsequent measurement reports.')
         self._button('Optimize', self._optimize, actions).setObjectName('optimize')
         self._button('Use exported phase in Simulation', self._use_export, actions).setObjectName('useExportInSimulation')
         self._button('Start Scan…', self._start_parameter_scan, actions).setObjectName('startParameterScan')
@@ -671,6 +674,11 @@ class MainWindow(W.QMainWindow):
         self._button('Browse…', self._select_measurement_run, source).setObjectName('selectMeasurementRun')
         self._button('Load SLM correction…', self._apply_slm_calibration, source).setObjectName(
             'loadMeasurementSLMCorrection')
+        self._button('Reference Phase…', self._apply_reference_phase, source).setToolTip(
+                    'Load the camera reference phase for analysis of the measured interference frames.')
+        self._button('Clear Corrections', self._clear_calibration, source)
+
+        
         frames, settling, buffer, match, feedback = self._forms(panel, 5)
         self.repeats = self._line(frames, 'Frames per phase', 1)
         self.settle = self._line(settling, 'Settle (s)', 0 if self.simulated else .3)
@@ -687,14 +695,12 @@ class MainWindow(W.QMainWindow):
         self.measure_signal = self._button('Intensity (Block ref.)', self._capture_measurement, capture)
         self.measure_signal.setObjectName('captureMeasurement')
         self.measure_signal.setToolTip('Block the external reference, if present, before capturing signal intensity.')
-        self.measure_interference = self._button('Frames for Extracting Phase', self._capture_interference, capture)
+        self.measure_interference = self._button('Extracting Phase', self._capture_interference, capture)
         self.measure_interference.setObjectName('captureInterference')
         self.measure_interference.setToolTip('Unblock the external reference before capturing I₀, I₁₂₀ and I₂₄₀.')
         self.measure_slm_status = _StatusLine('SLM capture correction: preset default')
         capture.addWidget(self.measure_slm_status, 1)
-        self._button('Reference Phase…', self._apply_reference_phase, capture).setToolTip(
-            'Load the camera reference phase for analysis of the measured interference frames.')
-        self._button('Clear Corrections', self._clear_calibration, capture)
+        self._scan_measurement_buffer = None
         self._parameter_scan_folder = None
         self._parameter_scan_remaining = []
         self._parameter_playback_id = None
@@ -707,31 +713,38 @@ class MainWindow(W.QMainWindow):
         archives.addWidget(label)
         archives.addWidget(self.measure_data_folder, 1)
         self._button('Browse…', self._select_measurement_folder, archives).setObjectName('selectMeasurementFolder')
-        actions = self._row(panel)
-        analyze = self._button('Analyze', self._analyze, actions)
-        analyze.setObjectName('analyzeMeasurement')
-        analyze.setToolTip('If the measurement looks wrong or peak matching fails, narrow the camera ROI '
-                           'in Device Settings to include only the beam array, then capture again.')
         self.measure_subtract_curvature = W.QCheckBox('Subtract curvature')
         self.measure_subtract_curvature.setToolTip('Subtract the entered quadratic phase before computing phase statistics')
-        actions.addWidget(self.measure_subtract_curvature)
+        archives.addWidget(self.measure_subtract_curvature)
         self.measure_curvature = W.QLineEdit('0')
         self.measure_curvature.setMaximumWidth(80)
         self.measure_curvature.setToolTip('Curvature number. Press Enter to apply.')
-        actions.addWidget(self.measure_curvature)
+        archives.addWidget(self.measure_curvature)
         self._controls.extend((self.measure_subtract_curvature, self.measure_curvature))
         self.measure_curvature.returnPressed.connect(lambda: self._guard(self._reanalyze_measurement_curvature))
         self.measure_subtract_curvature.toggled.connect(lambda: self._guard(self._reanalyze_measurement_curvature))
-        self.measure_status = _StatusLine('No measurement')
-        actions.addWidget(self.measure_status, 1)
+        actions = self._row(panel)
+        analyze = self._button('Analyze', self._analyze, actions)
+        self.measure_analyze = analyze
+        analyze.setObjectName('analyzeMeasurement')
+        analyze.setToolTip('If the measurement looks wrong or peak matching fails, narrow the camera ROI '
+                           'in Device Settings to include only the beam array, then capture again.')
         self._button('Export Target Config…', self._export_target_config, actions).setObjectName('exportTargetConfig')
         save_report = self._button('Save Report…', self._save_measurement, actions)
+        self.measure_save = save_report
         save_report.setObjectName('saveMeasurementReport')
         save_report.setToolTip('Save measurement and report under the selected optimization task')
+        
+        self.measure_status = _StatusLine('No measurement')
+        actions.addWidget(self.measure_status, 1)
         playback = self._row(panel)
         self._button('Play Scan…', self._open_parameter_scan, playback).setObjectName('openParameterScan')
         self.scan_next = self._button('Next', lambda: self._play_parameter_scan(False), playback)
         self.scan_auto = self._button('Auto Play', lambda: self._play_parameter_scan(True), playback)
+        self.scan_save = self._button('Save Scan…', self._save_parameter_scan, playback)
+        self.scan_save.setObjectName('saveParameterScan')
+        self.scan_export = self._button('Export Scan BMPs', self._export_scan_bmps, playback)
+        self.scan_export.setToolTip('Save corrected zero-degree patterns without displaying them or capturing images.')
         self.scan_next.setObjectName('nextParameterScan')
         self.scan_auto.setObjectName('autoParameterScan')
         playback.addWidget(W.QLabel('Dwell (s)'))
@@ -757,6 +770,8 @@ class MainWindow(W.QMainWindow):
         self.measure_result_tabs = W.QTabWidget()
         self.measure_result_tabs.addTab(self.metrics, 'Evaluation')
         self.measure_result_tabs.addTab(self.beam_table, 'Beam fits')
+        self._button('Clear Measurement', self._clear_current_measurement, playback).setToolTip(
+                    'Discard unsaved measurements and unload the selected run and scan. Saved archives remain available.')
         result_layout = self.measure_canvas.parentWidget().layout()
         result_layout.removeWidget(self.measure_canvas)
         self.measure_splitter = W.QSplitter(Qt.Vertical)
@@ -950,13 +965,6 @@ class MainWindow(W.QMainWindow):
                     raise ValueError(f'{label} requires {config.spot_count} values, one per beam')
                 corrections[key] = {'values': values, 'unit': unit}
         return config
-
-    def _set_evaluation_target(self):
-        """Adopt the current working target as the experimental goal."""
-        config = self._config(base=replace(self._base_config, evaluation_target=None))
-        self.workflow.optimization_corrections(config)
-        self._base_config = replace(self._base_config, evaluation_target=evaluation_target_from(config))
-        self.status.setText('Current target set as the measurement evaluation baseline')
 
     def _simulation_fields(self):
         """Map the old propagation controls to their editable replacements."""
@@ -1345,8 +1353,9 @@ class MainWindow(W.QMainWindow):
         name = validate_task_name(self.optimization_name.text())
         loaded = self._loaded_curvature
         curvature_source = loaded[1] if loaded is not None and config.curvature == loaded[0] else None
+        compact = self.compact_results.isChecked()
         self._submit('Optimize', lambda task: self.workflow.optimize(
-            config, task_name=name, zernike=terms, curvature_source=curvature_source, task=task), self._show_run)
+            config, task_name=name, zernike=terms, curvature_source=curvature_source, compact=compact, task=task), self._show_run)
 
     def _start_parameter_scan(self):
         """Preview and freeze a scan sequence before submitting offline generation."""
@@ -1447,26 +1456,65 @@ class MainWindow(W.QMainWindow):
         if path:
             self._load_parameter_scan(path)
 
+    def _clear_current_measurement(self):
+        """Reset both measurement entry points and discard temporary capture data."""
+        self.workflow.clear_measurement()
+        self.workflow.measurement_run = None
+        self._scan_measurement_buffer = None
+        self._parameter_scan_folder = self._parameter_playback_id = None
+        self._measurement_slm_shape = None
+        self._parameter_scan_remaining = []
+        self._measurement_result_visible = False
+        self._saved_measurement_name = self._desired_phases = None
+        self.measure_run_folder.clear()
+        self.measure_run_folder.setToolTip('')
+        self.measure_data_folder.clear()
+        self.scan_input_power.clear()
+        self.measure_status.setText('No measurement')
+        self.scan_playback_status.setText('No parameter scan loaded')
+        self.metrics.clear()
+        self.beam_table.setRowCount(0)
+        self.measure_canvas.figure.clear()
+        self.measure_canvas.draw_idle()
+        self.measure_result_tabs.show()
+        self._update_measurement_capture()
+        self._update_scan_playback()
+
     def _load_parameter_scan(self, path):
-        """Load a saved scan for independent playback in Measurement."""
+        """Start a new measurement session for the selected scan."""
+        buffer = self._scan_measurement_buffer
+        if buffer is not None and len(buffer.points) > buffer.saved_count:
+            raise ValueError('Save Scan or Clear Measurement before opening another scan.')
         manifest = load_scan(path)
+        self._scan_measurement_buffer = ScanMeasurementBuffer(Path(path).resolve())
         self._measurement_slm_shape = tuple(manifest['base_config']['hardware_shape'])
         self._parameter_scan_folder = Path(path)
+        self._parameter_playback_id = uuid4().hex
         self._measurement_result_visible = False
         self.measure_canvas.figure.clear()
         self.measure_canvas.draw_idle()
         self._update_scan_playback(manifest)
-        if any(row['acquired'] for row in manifest['steps']):
-            self._submit('Load scan results', lambda task: scan_capture_previews(path, manifest, task=task),
-                         self._show_scan_results)
+
+    def _export_scan_bmps(self):
+        """Write corrected scan patterns without connecting either device."""
+        folder = self._parameter_scan_folder
+        if folder is None:
+            raise ValueError('Load a parameter scan first')
+        self._submit('Export scan BMPs', lambda task: export_scan_patterns(self.workflow, folder, task=task),
+                     lambda path: self.scan_playback_status.setText(f'BMPs saved · {path}'))
 
     def _update_scan_playback(self, manifest=None):
         if manifest is not None:
             self._parameter_scan_remaining = [row['step'] for row in manifest['steps']
-                                              if row['generation_status'] == 'ready' and not row['acquired']]
+                                              if row['generation_status'] == 'ready'
+                                              and row['step'] not in self._scan_measurement_buffer.points]
         remaining = self._parameter_scan_remaining
         self.scan_next.setEnabled(bool(remaining) and not self.runner.busy)
         self.scan_auto.setEnabled(bool(remaining) and not self.runner.busy)
+        self.scan_export.setEnabled(self._parameter_scan_folder is not None and not self.runner.busy)
+        buffer = self._scan_measurement_buffer
+        self.scan_save.setEnabled(buffer is not None and len(buffer.points) > buffer.saved_count
+                                  and not self.runner.busy)
         if manifest is None:
             return
         folder = self._parameter_scan_folder.name
@@ -1487,22 +1535,39 @@ class MainWindow(W.QMainWindow):
         dwell = float(self.scan_dwell.text()) if automatic else 0.
         power = self.scan_input_power.text().strip()
         power = float(power) if power and not automatic else None
-        playback_id = uuid4().hex
+        playback_id = self._parameter_playback_id
+        buffer = self._scan_measurement_buffer
+
         def play(task):
             manifest = play_scan(self.workflow, folder, indices, task=task, dwell_s=dwell, capture=capture,
-                                 input_intensity=power, playback_id=playback_id)
-            return manifest, scan_capture_previews(folder, manifest, task=task)
+                                 input_intensity=power, playback_id=playback_id, buffer=buffer)
+            return manifest, buffer.previews()
 
         def finished(result):
             manifest, previews = result
             self._update_scan_playback(manifest)
             self.scan_input_power.clear()
-            self._parameter_playback_id = None
             if previews:
                 self._show_scan_results(previews)
 
         self._submit('Play parameter scan', play, finished)
         self._parameter_playback_id = playback_id
+
+    def _save_parameter_scan(self):
+        """Choose an archive name and write the scan points buffered so far."""
+        buffer = self._scan_measurement_buffer
+        if buffer is None or not buffer.points:
+            raise ValueError('Capture at least one scan point before saving')
+        parent = buffer.folder/'measurements'
+        index = 1
+        while (parent/f'measurement_{index:02d}').exists():
+            index += 1
+        name, accepted = W.QInputDialog.getText(
+            self, 'Save Scan', 'Measurement name', text=f'measurement_{index:02d}')
+        if accepted:
+            name = validate_task_name(name)
+            self._submit('Save Scan', lambda task: buffer.save(name, task=task),
+                         lambda path: self.scan_playback_status.setText(f'Scan saved · {path}'))
 
     def _show_scan_results(self, previews):
         """Plot captured intensities together in the main Measurement canvas."""
@@ -1535,12 +1600,16 @@ class MainWindow(W.QMainWindow):
     def _show_run(self, run):
         """Show the saved run, exported phase, simulated intensity, and loss curve."""
         saved = self.workflow.config
-        target = saved.evaluation_target
-        if target is not None:
-            target = {**target, 'corrections': resolved_correction_sources(target['corrections'], saved.preset_dir)}
-            self._base_config = replace(self._base_config, evaluation_target=target)
         self.run_label.setText(f'Run {run.run_dir.name}\n{run.optimization.steps} steps\n{run.run_dir}')
-        intensity = np.load(run.run_dir/'reconstructed_intensity.npy', allow_pickle=False)
+        path = run.run_dir/'reconstructed_intensity.npy'
+        if path.is_file():
+            intensity = np.load(path, allow_pickle=False)
+        else:
+            field = _reconstruct_exported_field(run.products['export_phase'], run.problem, saved)
+            rows, cols = field.shape
+            lo = np.maximum(0, np.floor(run.problem.spots.min(axis=0) - (50, 50*cols/rows)).astype(int))
+            hi = np.minimum(field.shape, np.ceil(run.problem.spots.max(axis=0) + (50, 50*cols/rows)).astype(int))
+            intensity = abs(field[lo[0]:hi[0], lo[1]:hi[1]])**2
         figure = self.opt_canvas.figure
         figure.clear()
         axes = figure.subplots(1, 3)
@@ -1581,8 +1650,14 @@ class MainWindow(W.QMainWindow):
         self._simulate()
 
     def _update_measurement_capture(self):
-        """Allow phase capture after Signal is available for this measurement."""
-        self.measure_interference.setEnabled(self.workflow.pending_interference is not None)
+        """Enable independent capture and gate full analysis on both acquisitions."""
+        selected = self.workflow.measurement_run is not None
+        data = self.workflow.measurement
+        self.measure_signal.setEnabled(selected)
+        self.measure_interference.setEnabled(selected)
+        self.measure_analyze.setEnabled(data is not None and data.intensity is not None
+                                        and data.phase_frames is not None)
+        self.measure_save.setEnabled(selected and data is not None)
 
     def _select_measurement_run(self):
         """Load the archived export without changing the Optimize panel or sending an SLM frame."""
@@ -1628,40 +1703,33 @@ class MainWindow(W.QMainWindow):
                       if 'path' in preset_phase else 'Optimize preset (inline values)')
         provenance = {'slm_calibration_source': source}
 
-        def captured(data):
-            self.measure_data_folder.clear()
-            self.measure_data_folder.setPlaceholderText('Current capture · Save Report… to archive')
-            self._saved_measurement_name = None
-            self._show_measurement(data)
+        self._submit('Capture intensity', lambda task: self.workflow.capture_signal(
+            settings, task=task, provenance=provenance), self._show_new_capture)
 
-        self._submit('Capture measurement', lambda task: self.workflow.capture_signal(
-            settings, task=task, provenance=provenance), captured)
+    def _show_new_capture(self, data):
+        self.measure_data_folder.clear()
+        self.measure_data_folder.setPlaceholderText('Current capture · Save Report… to archive')
+        self._saved_measurement_name = None
+        self._show_measurement(data)
 
     def _capture_interference(self):
-        """Acquire phase frames after the operator has restored the external reference."""
-        def captured(data):
-            self._saved_measurement_name = None
-            self._show_measurement(data)
-
-        self._submit('Capture interference', lambda task: self.workflow.capture_interference(task=task),
-                     captured)
+        """Acquire phase frames and display the automatically extracted phase."""
+        settings = self._settings()
+        self._submit('Extracting phase', lambda task: self.workflow.capture_interference(
+            settings, task=task, provenance={'slm_calibration_source': self.workflow.slm_calibration_source}),
+            self._show_new_capture)
 
     def _select_measurement_folder(self):
-        """Choose the camera data directory used by the standard Analyze action."""
+        """Load the saved capture so actions can reflect the available data."""
         path = self._folder('Select measurement folder')
         if path and Path(path) != Path(self.measure_data_folder.text()):
-            self.measure_data_folder.setText(path)
-            self.workflow.clear_measurement()
-            self._desired_phases = None
-            self._measurement_result_visible = False
-            self._saved_measurement_name = None
-            self.metrics.clear()
-            self.beam_table.setRowCount(0)
-            self.measure_canvas.figure.clear()
-            self.measure_canvas.draw_idle()
-            self.measure_result_tabs.show()
-            self.measure_status.setText('Measurement folder selected · Ready to analyze')
-            self._update_measurement_capture()
+            def loaded(data):
+                self.measure_data_folder.setText(path)
+                self._saved_measurement_name = None
+                self._show_measurement(data)
+
+            self._submit('Load measurement', lambda task: self.workflow.open_measurement_folder(path, task=task),
+                         loaded)
 
     def _show_measurement_status(self, data):
         """Show the run name, capture state, and human-readable archive name."""
@@ -1674,13 +1742,14 @@ class MainWindow(W.QMainWindow):
             archive_name = Path(self.measure_data_folder.text()).name
             if archive_name and archive_name != data.measurement_id:
                 parts.append(f'Archive {archive_name}')
-        parts.append('Signal + three phase frames captured' if data.phase_frames is not None else 'Signal captured')
+        if data.intensity is not None and data.phase_frames is not None:
+            parts.append('Signal + three phase frames captured')
+        elif data.intensity is not None:
+            parts.append('Signal captured')
+            parts.append('Unblock the external reference before Extracting Phase')
+        else:
+            parts.append('Phase extracted · Capture intensity with the reference blocked for full analysis')
         parts.append('Simulated' if data.metadata.get('simulated') else 'Camera data')
-        if self.workflow.pending_interference is not None:
-            action = self.measure_interference.text()
-            phase_instruction = (f'use {action}' if self.workflow.uses_optical_camera
-                                 else f'unblock the external reference before {action}')
-            parts.append(f'Analyze intensity now, or {phase_instruction}.')
         self.measure_status.setText(' · '.join(parts))
 
     def _show_measurement(self, data, *, plot=True):
@@ -1688,10 +1757,13 @@ class MainWindow(W.QMainWindow):
         self._show_measurement_status(data)
         self.metrics.clear()
         self.beam_table.setRowCount(0)
-        panels = [('Signal intensity', data.intensity, 'viridis')]
+        panels = [('Signal intensity', data.intensity, 'viridis')] if data.intensity is not None else []
         if data.phase_frames is not None:
             panels.extend((role, frame, 'viridis')
                           for role, frame in zip(('I₀', 'I₁₂₀', 'I₂₄₀'), data.phase_frames))
+            phase, _, _ = phasemap_3step(data.phase_frames)
+            panels.append(('Extracted relative phase (rad)', -phase, 'coolwarm',
+                           {'vmin': -np.pi, 'vmax': np.pi}))
         if plot:
             self._plot(self.measure_canvas, panels)
         self._desired_phases = None
@@ -1750,7 +1822,12 @@ class MainWindow(W.QMainWindow):
 
     def _save_measurement(self):
         """Save the active capture and the analysis made with the current curvature."""
-        directory, radius, curvature = self._measurement_analysis_inputs()
+        data = self.workflow.measurement
+        if data is None:
+            raise ValueError('Capture or select a measurement first')
+        complete = data.intensity is not None and data.phase_frames is not None
+        if complete:
+            directory, radius, curvature = self._measurement_analysis_inputs()
         source = self.workflow.require_measurement_run()
         parent = source.directory/'measurements'
         i = 1
@@ -1764,7 +1841,7 @@ class MainWindow(W.QMainWindow):
             def save(task):
                 evaluation = None
                 result = self.workflow.analysis
-                if result is None or result.metrics['curvature_subtraction']['curvature_number'] != curvature:
+                if complete and (result is None or result.metrics['curvature_subtraction']['curvature_number'] != curvature):
                     evaluation = self.workflow.analyze_measurement_folder(directory, radius, curvature=curvature, task=task)
                 task.check()
                 return self.workflow.save_named_measurement(name), evaluation
@@ -2254,13 +2331,16 @@ class MainWindow(W.QMainWindow):
             self.beam_table.setRowCount(0)
             self._desired_phases = None
         if name == 'Play parameter scan' and self._parameter_playback_id:
-            self._parameter_playback_id = None
             try:
                 manifest = load_scan(self._parameter_scan_folder)
             except (ValueError, OSError) as problem:
                 self.status.setText(f'{name}: {error} · Cannot reload scan: {problem}')
                 return
             self._update_scan_playback(manifest)
+            previews = self._scan_measurement_buffer.previews()
+            if previews:
+                self._show_scan_results(previews)
+                self.status.setText(f'{name}: {error}')
 
     def _idle(self):
         """Restore actions or continue the asynchronous shutdown sequence."""

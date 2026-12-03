@@ -8,6 +8,7 @@ from PIL import Image
 from scipy.stats import circmean, circstd
 
 from .models import MeasurementData
+from .phase_extraction import phasemap_3step
 
 
 def _read_image(path):
@@ -45,25 +46,29 @@ def _load_measurement_folders(root):
                 frame['file'] = (Path(name)/Path(frame['file']).name).as_posix()
         return log
 
-    signal = capture('intensity')
-    if not signal['complete'] or [group['role'] for group in signal['groups']] != ['Signal']:
-        raise ValueError('The intensity capture is incomplete')
-    intensity = _read_image(root/'intensity'/'mean_0000.npy')
-    phase = None
-    if (root/'phase'/'capture.json').is_file():
-        steps = capture('phase')
-        if steps['complete']:
-            if ([group['role'] for group in steps['groups']] != ['I0', 'I120', 'I240']
-                    or any(steps.get(key) != signal.get(key)
-                           for key in ('run_id', 'target_version', 'measurement_id'))):
-                raise ValueError('The phase capture does not match the intensity capture')
-            phase = np.stack([_read_image(root/'phase'/f'mean_{i:04}.npy') for i in range(3)])
-            if phase.shape[1:] != intensity.shape:
-                raise ValueError('Signal and phase frame sizes differ')
-            signal['groups'].extend(steps['groups'])
-            signal['stepped_arm'] = steps['stepped_arm']
-    return MeasurementData(intensity, phase, signal['measurement_id'], signal['run_id'],
-                           signal['target_version'], signal)
+    intensity = phase = None
+    logs = []
+    for name, roles in (('intensity', ['Signal']), ('phase', ['I0', 'I120', 'I240'])):
+        if not (root/name/'capture.json').is_file():
+            continue
+        log = capture(name)
+        if not log['complete'] or [group['role'] for group in log['groups']] != roles:
+            raise ValueError(f'The {name} capture is incomplete or out of order')
+        frames = [_read_image(root/group['mean']) for group in log['groups']]
+        if name == 'intensity':
+            intensity = frames[0]
+        else:
+            phase = np.stack(frames)
+        logs.append(log)
+    metadata = logs[0]
+    if len(logs) == 2:
+        if (phase.shape[1:] != intensity.shape or any(logs[1].get(key) != metadata.get(key)
+                for key in ('run_id', 'target_version', 'measurement_id'))):
+            raise ValueError('The phase capture does not match the intensity capture')
+        metadata['groups'].extend(logs[1]['groups'])
+        metadata['stepped_arm'] = logs[1]['stepped_arm']
+    return MeasurementData(intensity, phase, metadata['measurement_id'], metadata['run_id'],
+                           metadata['target_version'], metadata)
 
 
 def load_measurement(path, *, phase_paths=None, metadata=None) -> MeasurementData:
@@ -75,18 +80,16 @@ def load_measurement(path, *, phase_paths=None, metadata=None) -> MeasurementDat
     and settings in metadata for imports that lack an archive.
     """
     path = Path(path)
-    if (path/'intensity').is_dir():
+    if any((path/name/'capture.json').is_file() for name in ('intensity', 'phase')):
         return _load_measurement_folders(path)
-    if (path/'phase').is_dir():
-        raise ValueError('Phase analysis needs the Signal capture in the intensity folder')
-    if path.is_dir() and (path/'measurement.npz').is_file():
-        path = path/'measurement.npz'
+    if path.is_dir():
+        path = next((path/name for name in ('data.npz', 'measurement.npz') if (path/name).is_file()), path)
     if phase_paths is None and path.suffix.lower() == '.npz':
         with np.load(path, allow_pickle=False) as bundle:
-            if 'metadata' in bundle and 'intensity' in bundle:
+            if 'metadata' in bundle and ('intensity' in bundle or 'phase_frames' in bundle):
                 recorded = json.loads(bundle['metadata'].item())
                 recorded.update(metadata or {})
-                return MeasurementData(bundle['intensity'], bundle['phase_frames'] if 'phase_frames' in bundle else None,
+                return MeasurementData(bundle.get('intensity'), bundle['phase_frames'] if 'phase_frames' in bundle else None,
                                        **recorded)
     if path.is_dir():
         def locate(stem):
@@ -116,11 +119,15 @@ def save_measurement(data: MeasurementData, directory) -> Path:
     """Save raw signal, optional ordered phase frames, and provenance without rescaling."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory/'measurement.npz'
+    path = directory/'data.npz'
     metadata = {key: getattr(data, key) for key in ('measurement_id', 'run_id', 'target_version', 'metadata')}
-    arrays = {'intensity': data.intensity, 'metadata': json.dumps(metadata, allow_nan=False)}
+    arrays = {'metadata': json.dumps(metadata, allow_nan=False)}
+    if data.intensity is not None:
+        arrays['intensity'] = data.intensity
     if data.phase_frames is not None:
         arrays['phase_frames'] = data.phase_frames
+        raw_phase, _, _ = phasemap_3step(data.phase_frames)
+        arrays['extracted_relative_phase'] = -raw_phase
     np.savez_compressed(path, **arrays)
     return path
 

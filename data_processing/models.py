@@ -29,7 +29,7 @@ class ProcessingConfig:
 class MeasurementData:
     """Linear signal and the optional ordered 0°, 120°, 240° interference frames."""
 
-    intensity: np.ndarray
+    intensity: np.ndarray | None
     phase_frames: np.ndarray | None = None  # Shape (3, rows, cols).
     measurement_id: str = ''
     run_id: str = ''

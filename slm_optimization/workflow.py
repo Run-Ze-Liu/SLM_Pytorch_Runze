@@ -154,7 +154,7 @@ def load_exported_phase(path):
     return phase, steering
 
 
-def save_run(result, run_dir, config, *, created_at=None, preset_slm_phase_applied=False):
+def save_run(result, run_dir, config, *, created_at=None, preset_slm_phase_applied=False, compact=False):
     """Save complete parameters, initial phase, outputs, and explicitly timed metrics.
 
     Args:
@@ -176,7 +176,9 @@ def save_run(result, run_dir, config, *, created_at=None, preset_slm_phase_appli
               'reconstructed_field': opt.reconstructed_field,
               'phase_hardware': result.products['hardware_phase'],
               'spots': result.problem.spots}
-    for name, array in arrays.items():
+    for name, array in ({} if compact else arrays).items():
+        if name == 'target_field':
+            array = array.astype(np.complex64, copy=False)
         np.save(run_dir/f'{name}.npy', array, allow_pickle=False)
     frequency = steering_frequency(config, config.steering_deg)
     steering = np.array((config.steering_deg, frequency), dtype=_STEERING_DTYPE)
@@ -184,8 +186,9 @@ def save_run(result, run_dir, config, *, created_at=None, preset_slm_phase_appli
     with (run_dir/'phase_export.npy').open('wb') as stream:
         np.save(stream, result.products['export_phase'], allow_pickle=False)
         np.save(stream, steering, allow_pickle=False)
-    for angle, frame in result.frames.items():
-        Image.fromarray(frame).save(run_dir/f'phase_mask0_{angle:g}.bmp')
+    if not compact:
+        for angle, frame in result.frames.items():
+            Image.fromarray(frame).save(run_dir/f'phase_mask0_{angle:g}.bmp')
     exported_field = _reconstruct_exported_field(result.products['export_phase'], result.problem, config)
     spots = result.problem.spots
     rows, cols = result.problem.amplitude.shape
@@ -197,7 +200,7 @@ def save_run(result, run_dir, config, *, created_at=None, preset_slm_phase_appli
     crop_xmin = max(0, int(np.floor(spots[:, 1].min()-margin_x)))
     crop_xmax = min(cols, int(np.ceil(spots[:, 1].max()+margin_x)))
     reconstructed_crop = exported_field[crop_ymin:crop_ymax, crop_xmin:crop_xmax]
-    if reconstructed_crop.size:
+    if not compact and reconstructed_crop.size:
         from matplotlib import colormaps
 
         rows, cols = exported_field.shape
@@ -235,7 +238,7 @@ def save_run(result, run_dir, config, *, created_at=None, preset_slm_phase_appli
 
 
 def run_once(config, *, corrections=None, observer=None, slm: SLMDevice | None = None, cancel_check=None,
-             task_name=None, run_name=None):
+             task_name=None, run_name=None, compact=False):
     """Execute and save a complete run with no experimental files or hardware by default.
 
     Args:
@@ -278,7 +281,7 @@ def run_once(config, *, corrections=None, observer=None, slm: SLMDevice | None =
                   for angle in config.phase_offsets_deg}
         result = RunResult(opt, products, frames, run_dir, problem)
         save_run(result, run_dir, config, created_at=started,
-                 preset_slm_phase_applied=corrections is None and data.slm_phase is not None)
+                 preset_slm_phase_applied=corrections is None and data.slm_phase is not None, compact=compact)
         if slm is not None:
             slm.display(frames[config.display_offset_deg].copy())
         return result
