@@ -51,8 +51,27 @@ The short run only checks execution; it is not a converged optical result. Use `
 - `data_processing/`: phase extraction, beam fitting, metrics, and calibration calculations.
 - `hardware_control/`: FLIR/PySpin, SLM display, and simulated devices.
 - `GUI/`: desktop application and experimental workflows.
+- `usb_scan/`: USB image preload and TCP software-trigger control; vendor DLLs are in `usb_scan/DLL/`.
 - `presets/`: example optimization settings.
 
 Optimization results are saved under `results/optimization/` by default. Load a saved optimization folder in **Measurement**; camera data and reports remain attached to that run. Calibration and parameter scans save into separate subfolders under `results/`. Generated results are excluded from Git by `.gitignore`.
 
 The simulated devices verify software flow only. Confirm SLM screen mapping, camera ROI, exposure, phase LUT, and reference-light switching on the actual optical setup before using measurement values for feedback.
+
+## USB Scan
+
+The **USB Scan** tab preloads encoded grayscale BMPs in filename order into the
+controller's memory, then selects them manually or through TCP commands from the
+ARTIQ host. Use zero-padded filenames such as `001.bmp`, `002.bmp`.
+
+The default vendor DLL directory is `usb_scan/DLL/`, included in the package.
+USB control requires 64-bit Windows, the vendor USB driver/runtime, and a USB
+connection to the SLM controller. No additional Python dependency is needed.
+Stop and disconnect USB Scan before reconnecting the DVI display backend.
+
+For host triggers, upload the sequence, choose **Host trigger (TCP)** and click
+**Arm triggers**. The host connects to the SLM computer's IP and configured port
+(default 5555), then sends `NEXT\n` or `SELECT <index>\n` over a persistent TCP
+connection. An acknowledgment confirms the SDK call completed; optical settling
+still takes additional time. See [usb_scan/README.md](usb_scan/README.md) for the
+host-side Python example and complete usage instructions.

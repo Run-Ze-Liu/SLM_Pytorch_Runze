@@ -15,7 +15,7 @@ from PIL import Image
 
 BASE = Path(__file__).resolve().parent
 SETTINGS = {
-    'dll_directory': '.',  # Both DLLs are beside this script.
+    'dll_directory': 'usb_scan/DLL',  # Relative to this script; contains both vendor DLLs.
     'images': ['path/to/image_A.bmp', 'path/to/image_B.bmp'],
     'slots': [0, 1],  # These controller slots will be overwritten by the test.
     'connected_devices': 1,  # SDK requires the number of USB-connected controllers.
@@ -77,7 +77,19 @@ def read_image(path):
 
 
 def main():
-    """Connect, preload images, then select stored slots interactively and verify readback."""
+    """Run the USB connection, upload, and interactive display test.
+
+    SETTINGS pairs each image path with a controller slot. Paths are relative to
+    BASE unless absolute. Images are already encoded grayscale, so no LUT or
+    phase conversion is applied here. Uploading replaces the contents of those
+    volatile slots; subsequent selections reuse the uploaded bytes.
+
+    A DVI-to-USB change requires a controller reboot and a second script run.
+    In USB mode, the terminal accepts slot numbers until the user enters q.
+    Readback checks controller image data, not the settled optical wavefront.
+    """
+    # Validate the slot-to-file mapping before connecting. Duplicate slot numbers
+    # would cause a later upload to replace an earlier image in the same test.
     slots = SETTINGS['slots']
     if (len(slots) != len(SETTINGS['images']) or not slots or len(set(slots)) != len(slots)
             or any(type(slot) is not int or not 0 <= slot <= 818 for slot in slots)):
@@ -85,7 +97,11 @@ def main():
     count, index = SETTINGS['connected_devices'], SETTINGS['device_index']
     if count < 1 or not 0 <= index < count:
         raise ValueError('Check connected_devices and device_index')
+    # Load the stdcall wrapper and retain its DLL search-path handle. Both vendor
+    # DLLs must be in dll_directory (usb_scan/DLL by default).
     library, search_path = load_library(BASE/SETTINGS['dll_directory'])
+    # Open_Dev fills this uint8 array with USB board IDs and returns a device
+    # count. These IDs are unrelated to Windows display/screen indices.
     ids = (U8*count)()
     opened = library.Open_Dev(ids, count)
     rebooted = False
@@ -95,14 +111,22 @@ def main():
         if opened != count:
             raise RuntimeError(f'Configured {count} controllers but SDK reported {opened}; correct the setting')
         print('USB board IDs:', list(ids))
+        # device_index selects an entry in the returned list. The head serial
+        # read below identifies the physical SLM chosen by that entry.
         board = ids[index]
+        # The SDK requires an 11-byte serial buffer, including its terminator.
         serial = ct.create_string_buffer(11)
         check(library.Check_HeadSerial(board, serial, 11), 'Check_HeadSerial')
         print('Connected SLM:', serial.value.decode('ascii', errors='replace'))
+        
+        # Pass a pointer so Mode_Check can write its output into this uint32.
+        # Frame-memory slot control requires mode 1 (USB/Trigger).
         mode = U32()
         check(library.Mode_Check(board, ct.byref(mode)), 'Mode_Check')
         print('Current mode:', {0: 'DVI', 1: 'USB/Trigger'}.get(mode.value, mode.value))
         if mode.value == 0:
+            # Mode_Select records the new mode; Reboot activates it and breaks
+            # the USB connection. Return now and reopen after re-enumeration.
             if input('Switch to USB mode and reboot the controller? [y/N] ').strip().lower() == 'y':
                 check(library.Mode_Select(board, 1), 'Mode_Select')
                 library.Reboot(board)
@@ -111,9 +135,13 @@ def main():
             return
         if mode.value != 1:
             raise RuntimeError(f'Unexpected controller mode {mode.value}')
+        # Read and validate all files before uploading any of them. Keeping the
+        # contiguous arrays alive also keeps the pointers valid during each call.
         images = {slot: read_image(BASE/path) for slot, path in zip(slots, SETTINGS['images'])}
         print('Uploading into slots:', slots)
         for slot, frame in images.items():
+            # Arguments: board ID, byte pointer, number of bytes, width, height,
+            # destination slot. NumPy shape is (height, width), hence [1], [0].
             check(library.Write_FMemArray(board, frame.ctypes.data_as(P8), frame.size,
                                           SHAPE[1], SHAPE[0], slot), 'Write_FMemArray')
             print(f'Loaded slot {slot}')
@@ -127,18 +155,28 @@ def main():
                 print('Choose one of the uploaded slots.')
                 continue
             slot = int(choice)
+            # This sends only a slot-selection command. No image bytes are
+            # transferred again when switching between the preloaded slots.
             check(library.Change_DispSlot(board, slot), 'Change_DispSlot')
+            # Delay before checking controller readback. This setting is not a
+            # measurement of the liquid crystal's optical settling time.
             sleep(SETTINGS['readback_delay_s'])
+            # Allocate a writable output buffer for the SDK. Successful readback
+            # should match the original encoded bytes at every active pixel.
             actual = np.empty(SHAPE, dtype=np.uint8)
             check(library.Check_Disp_IMG(board, actual.size, SHAPE[1], SHAPE[0],
                                         actual.ctypes.data_as(P8)), 'Check_Disp_IMG')
+            # Repeated checks of the same slot replace its previous readback BMP.
             Image.fromarray(actual).save(output/f'slot_{slot}_readback.bmp')
             print(f'Displaying slot {slot}; exact byte readback match: {np.array_equal(actual, images[slot])}')
     finally:
+        # Close a successfully opened connection even if upload/display fails.
+        # After Reboot the original connection is invalid, so skip Close_Dev.
         try:
             if opened == count and not rebooted:
                 check(library.Close_Dev(ids, count), 'Close_Dev')
         finally:
+            # Release the dependency search path after USB cleanup.
             search_path.close()
 
 

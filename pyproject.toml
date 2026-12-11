@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "slm-optimization-clean"
-version = "0.2.5"
+version = "0.2.6"
 description = "SLM phase optimization, measurement, calibration, and GUI"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
@@ -28,8 +28,11 @@ slm-optimize = "start_SLM:main"
 slm-gui = "GUI.launch_gui:main"
 
 [tool.setuptools]
-packages = ["slm_optimization", "data_processing", "hardware_control", "GUI"]
+packages = ["slm_optimization", "data_processing", "hardware_control", "GUI", "usb_scan"]
 py-modules = ["start_SLM"]
+
+[tool.setuptools.package-data]
+usb_scan = ["DLL/*.dll", "README.md"]
 
 [tool.setuptools.data-files]
 "share/slm-optimization/presets" = ["presets/*.json"]

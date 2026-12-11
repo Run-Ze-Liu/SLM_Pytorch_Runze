@@ -1,16 +1,19 @@
 """Build the SLM window and translate operator actions into experiment tasks."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 import numpy as np
 from PIL import Image
 from PyQt5 import QtWidgets as W
-from PyQt5.QtCore import QLocale, QSettings, Qt
+from PyQt5.QtCore import QLocale, QSettings, Qt, QTimer
 from PyQt5.QtGui import QDoubleValidator
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
+from usb_scan.core import TriggerServer, USBScan, bmp_files
 
 from data_processing.phase_extraction import phasemap_3step
 from data_processing.report import plot_measurement
@@ -65,7 +68,7 @@ class _StatusLine(W.QLabel):
 
 
 class MainWindow(W.QMainWindow):
-    """Device controls plus independent simulation, optimization, measurement and calibration pages."""
+    """Device controls and independent simulation, optimization, measurement, calibration and USB pages."""
 
     def __init__(self, workflow, runner, bridge, *, simulated=False):
         super().__init__()
@@ -100,6 +103,7 @@ class MainWindow(W.QMainWindow):
         self._optimization_page()
         self._measurement_page()
         self._calibration_page()
+        self._usb_scan_page()
         self._restore_defaults()
         self._track_defaults()
         self.status = W.QLabel()
@@ -123,6 +127,14 @@ class MainWindow(W.QMainWindow):
         if not during_task:
             self._controls.append(button)
         return button
+
+    def _check_usb_connection(self):
+        """Release the display backend before opening direct USB control of the SLM."""
+        if self.runner.busy:
+            raise RuntimeError('Wait for the current experiment task before connecting USB')
+        if self.bridge.connected:
+            self.bridge.close()
+            self._device_status()
 
     def _guard(self, operation):
         """Show errors from input validation and synchronous device operations."""
@@ -359,6 +371,8 @@ class MainWindow(W.QMainWindow):
 
         def slm_connect():
             """Open or switch the selected display from the GUI thread."""
+            if self.usb_controller.status()['connected']:
+                raise RuntimeError('Disconnect USB Scan before connecting the DVI display backend')
             save_settings()
             if self.simulated:
                 shape = self._fake_slm_shape()
@@ -965,6 +979,301 @@ class MainWindow(W.QMainWindow):
                     raise ValueError(f'{label} requires {config.spot_count} values, one per beam')
                 corrections[key] = {'values': values, 'unit': unit}
         return config
+
+    def _usb_scan_page(self):
+        """Build USB preload and trigger controls above the ordered file table."""
+        self.usb_controller = USBScan()
+        self.usb_listener = TriggerServer(self.usb_controller)
+        self.usb_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='usb-scan')
+        self.usb_future = None
+        self.usb_cancel = Event()
+        self.usb_paths = ()
+        self.usb_closing = self.usb_shutdown_complete = False
+        self.usb_preferences = QSettings('SLM Research', 'USBScan')
+        page = W.QWidget()
+        layout = W.QVBoxLayout(page)
+        self.tabs.addTab(page, 'USB Scan')
+        controls = W.QWidget()
+        self.usb_controls = controls
+        self.usb_browse_buttons = []
+        controls.setSizePolicy(W.QSizePolicy.Preferred, W.QSizePolicy.Fixed)
+        grid = W.QGridLayout(controls)
+        grid.setContentsMargins(10, 10, 10, 10)
+        layout.addWidget(controls)
+
+        bundled = Path(__file__).resolve().parents[1]/'usb_scan'/'DLL'
+        self.usb_dll_folder = W.QLineEdit(str(bundled))
+        self.usb_folder = W.QLineEdit()
+        for column, label, entry in ((0, 'USB DLL folder', self.usb_dll_folder),
+                                     (3, 'BMP folder', self.usb_folder)):
+            grid.addWidget(W.QLabel(label), 0, column)
+            grid.addWidget(entry, 0, column+1)
+            browse = W.QPushButton('Browse…')
+            browse.clicked.connect(lambda checked=False, entry=entry: self._usb_browse(entry))
+            grid.addWidget(browse, 0, column+2)
+            self.usb_browse_buttons.append(browse)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(4, 1)
+        self.usb_count = W.QSpinBox()
+        self.usb_count.setRange(1, 255)
+        self.usb_index = W.QSpinBox()
+        self.usb_index.setRange(0, 254)
+        self.usb_start_slot = W.QSpinBox()
+        self.usb_start_slot.setRange(0, 818)
+        self.usb_mode = W.QComboBox()
+        self.usb_mode.addItems(['Manual', 'Host trigger (TCP)'])
+        self.usb_repeat = W.QCheckBox('Repeat sequence')
+        self.usb_host = W.QLineEdit('0.0.0.0')
+        self.usb_port = W.QSpinBox()
+        self.usb_port.setRange(1, 65535)
+        self.usb_port.setValue(5555)
+        settings = W.QHBoxLayout()
+        grid.addLayout(settings, 1, 0, 1, 6)
+        for label, entry in (('USB controllers', self.usb_count), ('Device index', self.usb_index),
+                             ('First slot', self.usb_start_slot), ('Control mode', self.usb_mode),
+                             ('Listen address', self.usb_host), ('TCP port', self.usb_port)):
+            settings.addWidget(W.QLabel(label))
+            settings.addWidget(entry, 1)
+        settings.addWidget(self.usb_repeat)
+        self.usb_buttons = {}
+        actions = W.QHBoxLayout()
+        grid.addLayout(actions, 2, 0, 1, 6)
+        for text, operation in (
+                ('Connect USB', self._usb_connect), ('Enable USB / Reboot', self._usb_enable_usb),
+                ('Upload BMPs', self._usb_upload), ('Display selected', self._usb_select),
+                ('Next', self._usb_next), ('Arm triggers', self._usb_arm),
+                ('Stop triggers', self._usb_stop), ('Disconnect USB', self._usb_disconnect)):
+            button = self._button(text, operation, actions, during_task=True)
+            actions.setStretchFactor(button, 1)
+            self.usb_buttons[text] = button
+        self.usb_status = W.QLabel('USB disconnected')
+        self.usb_status.setWordWrap(True)
+        self.usb_message = W.QLabel('')
+        self.usb_message.setWordWrap(True)
+        grid.addWidget(self.usb_status, 3, 0, 1, 6)
+        grid.addWidget(self.usb_message, 4, 0, 1, 6)
+        self.usb_dll_folder.setToolTip('Folder containing hpkSLMda.dll and hpkSLMdaLV.dll.')
+        self.usb_folder.setToolTip(
+            'BMPs directly in this folder, sorted by filename without case sensitivity. '
+            'Use zero-padded names such as 01.bmp, 02.bmp; subfolders are excluded.')
+        self.usb_count.setToolTip('Expected number of USB-connected controllers; use 1 for one SLM.')
+        self.usb_index.setToolTip('Zero-based index of the USB controller; use 0 for one SLM.')
+        self.usb_start_slot.setToolTip('First controller memory slot to overwrite; slots range from 0 to 818.')
+        self.usb_mode.setToolTip('Select images manually or accept TCP software triggers from the ARTIQ host.')
+        self.usb_host.setToolTip(
+            'Local listen address. 0.0.0.0 accepts connections on all interfaces; '
+            'the ARTIQ host connects to this computer\'s actual IP address.')
+        self.usb_port.setToolTip('TCP listening port; use the same port on the ARTIQ host.')
+        self.usb_repeat.setToolTip('Return to the first image when advancing past the last image.')
+        for name, tip in {
+                'Connect USB': 'Open the USB controller and read its serial and mode; close existing DVI control first.',
+                'Enable USB / Reboot': 'Switch from DVI to USB mode and reboot. Reconnect after the controller restarts.',
+                'Upload BMPs': 'Upload BMPs in filename order, overwriting consecutive slots. Does not select an image.',
+                'Display selected': 'Display the selected table entry from controller memory.',
+                'Next': 'Display the next image in filename order. After uploading, the first click selects index 0.',
+                'Arm triggers': 'Start the TCP listener. First NEXT after arming selects index 0. '
+                                'Send NEXT or SELECT <index>, followed by a newline. '
+                                'OK confirms the USB command returned; allow optical settling before exposure.',
+                'Stop triggers': 'Close the TCP listener and its client connections; retain the USB connection.',
+                'Disconnect USB': 'Stop triggers and release USB. Reconnect and upload again before use.',
+        }.items():
+            self.usb_buttons[name].setToolTip(tip)
+        self.usb_status.setToolTip('Last SDK call measures the USB selection command, not optical settling time.')
+        self.usb_table = W.QTableWidget(0, 3)
+        self.usb_table.setHorizontalHeaderLabels(['Index (0-based)', 'SLM slot', 'BMP filename'])
+        self.usb_table.setSelectionBehavior(W.QAbstractItemView.SelectRows)
+        self.usb_table.setSelectionMode(W.QAbstractItemView.SingleSelection)
+        self.usb_table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
+        self.usb_table.horizontalHeader().setSectionResizeMode(2, W.QHeaderView.Stretch)
+        layout.addWidget(self.usb_table, 1)
+        for key, entry in (('dll_folder', self.usb_dll_folder), ('folder', self.usb_folder), ('host', self.usb_host)):
+            entry.setText(self.usb_preferences.value(key, entry.text()))
+        old_dll_folder = Path(__file__).resolve().parents[2]/'SLM_Pytorch_Runze'/'DLL'
+        if Path(self.usb_dll_folder.text()) == old_dll_folder:
+            self.usb_dll_folder.setText(str(bundled))
+            self.usb_preferences.setValue('dll_folder', str(bundled))
+        self.usb_port.setValue(self.usb_preferences.value('port', 5555, type=int))
+        for name in ('count', 'index', 'start_slot'):
+            entry = getattr(self, 'usb_'+name)
+            entry.setValue(self.usb_preferences.value(name, entry.value(), type=int))
+        self.usb_mode.setCurrentIndex(self.usb_preferences.value('mode', 0, type=int))
+        self.usb_repeat.setChecked(self.usb_preferences.value('repeat', False, type=bool))
+        self.usb_folder.editingFinished.connect(lambda: self._guard(self._usb_list_files))
+        self.usb_start_slot.valueChanged.connect(self._usb_refresh_table)
+        self.usb_start_slot.valueChanged.connect(self._usb_update_buttons)
+        self.usb_mode.currentTextChanged.connect(self._usb_update_buttons)
+        self.usb_timer = QTimer(self)
+        self.usb_timer.timeout.connect(self._usb_poll)
+        self.usb_timer.start(100)
+        self._usb_update_buttons()
+
+    def _usb_browse(self, entry):
+        """Select a USB input folder and refresh its file preview."""
+        folder = W.QFileDialog.getExistingDirectory(self, 'Select folder', entry.text())
+        if folder:
+            entry.setText(folder)
+            if entry is self.usb_folder:
+                self._guard(self._usb_list_files)
+
+    def _usb_list_files(self):
+        """Freeze the preview order; upload rescans before making any SDK writes."""
+        self.usb_paths = bmp_files(self.usb_folder.text())
+        self._usb_refresh_table()
+        self.usb_message.setText(f'{len(self.usb_paths)} BMPs, sorted by filename')
+        self._usb_update_buttons()
+
+    def _usb_refresh_table(self):
+        """Show the filename order and destination controller slots."""
+        self.usb_table.setRowCount(len(self.usb_paths))
+        for row, path in enumerate(self.usb_paths):
+            for column, value in enumerate((row, self.usb_start_slot.value()+row, path.name)):
+                self.usb_table.setItem(row, column, W.QTableWidgetItem(str(value)))
+
+    def _usb_submit(self, operation, message):
+        """Run a potentially slow USB operation outside the GUI thread."""
+        if self.usb_future is not None:
+            raise RuntimeError('Wait for the current USB operation')
+        self.usb_message.setText(message)
+        self.usb_future = self.usb_executor.submit(operation)
+        self._usb_update_buttons()
+
+    def _usb_connect(self):
+        """Release DVI control before opening the requested USB controller."""
+        self._check_usb_connection()
+        folder, count, index = self.usb_dll_folder.text(), self.usb_count.value(), self.usb_index.value()
+        self._usb_submit(lambda: self.usb_controller.connect(folder, count, index), 'Connecting USB…')
+
+    def _usb_enable_usb(self):
+        """Ask before rebooting the controller into USB mode."""
+        answer = W.QMessageBox.question(self, 'Enable USB mode',
+                                       'Reboot the controller into USB mode? Reconnect after it restarts.')
+        if answer == W.QMessageBox.Yes:
+            self._usb_submit(self.usb_controller.enable_usb, 'Rebooting; reconnect after USB re-enumeration…')
+
+    def _usb_upload(self):
+        """Validate and preload the current folder in filename order."""
+        self._usb_list_files()
+        paths, start = self.usb_paths, self.usb_start_slot.value()
+        self.usb_cancel.clear()
+        def check_cancel():
+            if self.usb_cancel.is_set():
+                raise RuntimeError('Upload cancelled; upload again before selecting slots')
+        self._usb_submit(lambda: self.usb_controller.preload(paths, start, check_cancel=check_cancel),
+                     f'Uploading {len(paths)} images into slots {start}–{start+len(paths)-1}…')
+
+    def _usb_select(self):
+        """Display the selected preloaded image in manual mode."""
+        row = self.usb_table.currentRow()
+        if row < 0:
+            raise ValueError('Select a file row first')
+        self._usb_submit(lambda: self.usb_controller.select(row), 'Selecting stored image…')
+
+    def _usb_next(self):
+        """Advance one stored image, optionally repeating the sequence."""
+        with self.usb_controller.lock:
+            self.usb_controller.wrap = self.usb_repeat.isChecked()
+        self._usb_submit(self.usb_controller.advance, 'Selecting next image…')
+
+    def _usb_arm(self):
+        """Listen for ARTIQ host commands and reset the sequence index."""
+        address = self.usb_listener.start(self.usb_host.text().strip(), self.usb_port.value(), self.usb_repeat.isChecked())
+        self.usb_message.setText(f'Listening on {address[0]}:{address[1]}. NEXT starts at index 0.')
+        self._usb_update_buttons()
+
+    def _usb_stop(self):
+        """Stop accepting triggers and close host connections."""
+        self.usb_listener.stop()
+        self.usb_message.setText('Trigger listener stopped')
+        self._usb_update_buttons()
+
+    def _usb_disconnect(self):
+        """Stop triggers and release USB on the background worker."""
+        def disconnect():
+            self.usb_listener.stop()
+            self.usb_controller.close()
+        self._usb_submit(disconnect, 'Disconnecting USB…')
+
+    def _usb_update_buttons(self, *_):
+        """Enable USB actions only when connection and upload state permit."""
+        # Avoid waiting on the controller lock while a long upload is in progress.
+        if self.usb_future is not None or self.usb_closing:
+            self.usb_controls.setEnabled(False)
+            for button in self.usb_buttons.values():
+                button.setEnabled(False)
+            return
+        self.usb_controls.setEnabled(True)
+        state = self.usb_controller.status()
+        connected, armed = state['connected'], state['armed']
+        ready = (connected and state['mode'] == 1 and state['count'] > 0
+                 and self.usb_paths == self.usb_controller.paths
+                 and self.usb_start_slot.value() == self.usb_controller.slots[0])
+        manual = self.usb_mode.currentIndex() == 0
+        enabled = {
+            'Connect USB': not connected, 'Disconnect USB': connected,
+            'Enable USB / Reboot': connected and state['mode'] == 0,
+            'Upload BMPs': connected and state['mode'] == 1 and not armed,
+            'Display selected': ready and manual and not armed,
+            'Next': ready and manual and not armed,
+            'Arm triggers': ready and not manual and not armed,
+            'Stop triggers': armed,
+        }
+        for name, button in self.usb_buttons.items():
+            button.setEnabled(enabled[name])
+        for entry in (self.usb_folder, self.usb_start_slot, self.usb_mode, self.usb_repeat, self.usb_host, self.usb_port):
+            entry.setEnabled(not armed)
+        for button in self.usb_browse_buttons:
+            button.setEnabled(not armed)
+
+    def _usb_poll(self):
+        """Refresh USB status and finish asynchronous operations or shutdown."""
+        if self.usb_future is not None:
+            if not self.usb_future.done():
+                return
+            future, self.usb_future = self.usb_future, None
+            try:
+                future.result()
+                if not self.usb_closing:
+                    self.usb_message.setText('USB operation completed')
+            except Exception as error:
+                self.usb_message.setText(f'{type(error).__name__}: {error}')
+            if self.usb_closing:
+                self.usb_executor.shutdown(wait=False)
+                self.usb_timer.stop()
+                self.usb_shutdown_complete = True
+                if self._closing and self._can_close:
+                    self.close()
+                return
+        state = self.usb_controller.status()
+        mode = {0: 'DVI', 1: 'USB'}.get(state['mode'], '--')
+        current = state['current_index']
+        filename = self.usb_controller.paths[current].name if current is not None else '--'
+        self.usb_status.setText(
+            f'{state["serial"] or "USB disconnected"}; {mode}; {state["count"]} uploaded; '
+            f'Display {current if current is not None else "--"}: {filename}; '
+            f'Triggers {state["triggers"]}; Last SDK call {state["command_ns"]/1e6:.3f} ms')
+        if state['last_error']:
+            self.usb_message.setText(state['last_error'])
+        self._usb_update_buttons()
+
+    def _usb_shutdown(self):
+        """Cancel an upload, then stop triggers and close USB on the background worker."""
+        if self.usb_closing:
+            return
+        self.usb_closing = True
+        self.usb_cancel.set()
+        for key, entry in (('dll_folder', self.usb_dll_folder), ('folder', self.usb_folder), ('host', self.usb_host)):
+            self.usb_preferences.setValue(key, entry.text())
+        self.usb_preferences.setValue('port', self.usb_port.value())
+        for name in ('count', 'index', 'start_slot'):
+            self.usb_preferences.setValue(name, getattr(self, 'usb_'+name).value())
+        self.usb_preferences.setValue('mode', self.usb_mode.currentIndex())
+        self.usb_preferences.setValue('repeat', self.usb_repeat.isChecked())
+        def cleanup():
+            self.usb_listener.stop()
+            self.usb_controller.close()
+        # The single executor runs cleanup after any operation already in progress.
+        self.usb_future = self.usb_executor.submit(cleanup)
+        self._usb_update_buttons()
 
     def _simulation_fields(self):
         """Map the old propagation controls to their editable replacements."""
@@ -2375,12 +2684,16 @@ class MainWindow(W.QMainWindow):
     def closeEvent(self, event):
         """Request cooperative stop without blocking the Qt event loop."""
         if self._can_close:
+            if not self.usb_shutdown_complete:
+                event.ignore()
+                return
             self._save_defaults()
             event.accept()
             return
         event.ignore()
         if not self._closing:
             self._closing = True
+            self._usb_shutdown()
             for widget in self._controls:
                 widget.setEnabled(False)
             self.runner.request_stop()
