@@ -2,6 +2,7 @@
 
 Protocol (ASCII, one command per line): NEXT, SELECT <zero-based index>, PING.
 Replies: OK <index> <slot> <DLL-call-nanoseconds>, PONG, or ERR <message>.
+SELECT_TIMED <index> appends receive-to-DLL and DLL-return-to-reply nanoseconds.
 The first NEXT after arming displays the first file. Acknowledgement means the
 SDK call completed; the liquid crystal may still be settling.
 """
@@ -91,6 +92,7 @@ class USBScan:
         self.current_index, self.next_index = None, 0
         self.armed, self.wrap = False, False
         self.trigger_count, self.command_ns = 0, 0
+        self._dll_start_ns = self._dll_end_ns = 0
         self.last_error = ''
 
     def connect(self, directory, count=1, index=0):
@@ -176,8 +178,11 @@ class USBScan:
                 raise ValueError('Sequence index is outside the uploaded file list')
             slot = self.slots[index]
             start = perf_counter_ns()
-            _check(self.dll.Change_DispSlot(self.board, slot), 'Change_DispSlot')
-            self.command_ns = perf_counter_ns()-start
+            status = self.dll.Change_DispSlot(self.board, slot)
+            end = perf_counter_ns()
+            _check(status, 'Change_DispSlot')
+            self._dll_start_ns, self._dll_end_ns = start, end
+            self.command_ns = end-start
             self.current_index, self.next_index = index, index+1
             self.trigger_count += int(triggered)
             self.last_error = ''
@@ -235,6 +240,7 @@ class _TriggerHandler(socketserver.StreamRequestHandler):
         while not self.server.stopping.is_set():
             try:
                 command = self.rfile.readline(129)
+                received_ns = perf_counter_ns()
             except OSError:
                 return  # Stop or a client reset can interrupt a blocked read.
             if not command:
@@ -258,11 +264,16 @@ class _TriggerHandler(socketserver.StreamRequestHandler):
                         return
                     if words == ['NEXT']:
                         result = controller.advance(triggered=True)
-                    elif len(words) == 2 and words[0] == 'SELECT':
+                    elif len(words) == 2 and words[0] in ('SELECT', 'SELECT_TIMED'):
                         result = controller.select(int(words[1]), triggered=True)
                     else:
-                        raise ValueError('Expected NEXT, SELECT <index>, or PING')
-                response = f'OK {result[0]} {result[1]} {result[2]}\n'
+                        raise ValueError('Expected NEXT, SELECT <index>, SELECT_TIMED <index>, or PING')
+                    dll_start_ns, dll_end_ns = controller._dll_start_ns, controller._dll_end_ns
+                response = f'OK {result[0]} {result[1]} {result[2]}'
+                if words[0] == 'SELECT_TIMED':
+                    reply_ns = perf_counter_ns()
+                    response += f' {dll_start_ns-received_ns} {reply_ns-dll_end_ns}'
+                response += '\n'
             except Exception as error:
                 with controller.lock:
                     controller.last_error = str(error)
