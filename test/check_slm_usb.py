@@ -4,19 +4,27 @@ Requires matching 64-bit stdcall hpkSLMdaLV.dll and hpkSLMda.dll, plus the
 vendor runtime and USB driver. BMPs must already be LUT-encoded grayscale.
 Uploads overwrite the configured volatile frame-memory slots.
 """
+import argparse
+import csv
 import ctypes as ct
+from datetime import datetime
+import math
 import os
 from pathlib import Path
-from time import sleep
+from statistics import median
+from time import perf_counter_ns, sleep
 
 import numpy as np
 from PIL import Image
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, get_native_id
 
 
 BASE = Path(__file__).resolve().parent
 SETTINGS = {
     'dll_directory': 'usb_scan/DLL',  # Relative to this script; contains both vendor DLLs.
-    'images': ['path/to/image_A.bmp', 'path/to/image_B.bmp'],
+    'images': [r"C:\Users\TrappedIonRiceDell1\Documents\Python Scripts\results\usb_slm_test\slot_0_readback.bmp",
+               r"C:\Users\TrappedIonRiceDell1\Documents\Python Scripts\results\usb_slm_test\slot_1_readback.bmp"],
     'slots': [0, 1],  # These controller slots will be overwritten by the test.
     'connected_devices': 1,  # SDK requires the number of USB-connected controllers.
     'device_index': 0,       # Index in the returned USB board-ID list.
@@ -34,11 +42,11 @@ def load_library(directory):
         raise RuntimeError('Use 64-bit Python on Windows with these DLLs')
     directory = directory.resolve(strict=True)
     for name in ('hpkSLMda.dll', 'hpkSLMdaLV.dll'):
-        if not (directory/name).is_file():
-            raise FileNotFoundError(directory/name)
+        if not (directory / name).is_file():
+            raise FileNotFoundError(directory / name)
     handle = os.add_dll_directory(str(directory))
     try:
-        dll = ct.WinDLL(str(directory/'hpkSLMdaLV.dll'))
+        dll = ct.WinDLL(str(directory / 'hpkSLMdaLV.dll'))
     except OSError:
         handle.close()
         raise
@@ -76,6 +84,54 @@ def read_image(path):
     return np.ascontiguousarray(frame)
 
 
+def test_switching(library, board, slots, output, interval, count, stop = None):
+    """Time local USB selections. Step zero selects the initial image.
+
+    Sleep after each SDK return, as the TCP client does after each reply.
+    Keep the failed call and stop immediately if the SDK returns an error.
+    No image readback, console output or disk writes occur in the timed loop.
+    """
+    mode = 'cross_thread' if stop is not None else 'same thread'
+    path = output / f"switching_{datetime.now():%Y%m%d_%H%M%S_%f}.csv"
+    print(f'selection thread: {get_native_id()} ({mode})')
+    select = library.Change_DispSlot
+    records = []
+    print(f'Initial slot {slots[0]}, then {count} switches, delay {interval:g} s')
+    print(f'Results: {path}', flush=True)
+    with path.open('x', newline='', encoding='utf-8') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(('step', 'slot', 'interval_s', 'start_ns', 'start_gap_ns',
+                         'idle_ns', 'dll_call_ns', 'sdk_status'))
+        origin = perf_counter_ns()
+        try:
+            for step in range(count + 1):
+                if step and interval:
+                    sleep(interval)
+                slot = slots[step % 2]
+                start = perf_counter_ns()
+                status = select(board, slot)
+                end = perf_counter_ns()
+                records.append((step, slot, interval, start - origin,
+                                start - previous_start if step else '',
+                                start - previous_end if step else '', end - start, status))
+                if status != 1:
+                    break
+                previous_start, previous_end = start, end
+        finally:
+            writer.writerows(records)
+
+    successful = [row[6] / 1e6 for row in records[1:] if row[7] == 1]
+    print(f'Successful switches: {len(successful)}/{count} (excluding initialization)')
+    if successful:
+        print(f'DLL ms: min {min(successful):.3f}, median {median(successful):.3f}, '
+              f'max {max(successful):.3f}')
+    step, slot, _, _, gap, _, duration, status = records[-1]
+    if status != 1:
+        spacing = f', start gap {gap / 1e6:.3f} ms' if step else ''
+        raise SystemExit(f'Change_DispSlot failed at step {step}, slot {slot}, '
+                         f'SDK status {status}, DLL {duration / 1e6:.3f} ms{spacing}')
+
+
 def main():
     """Run the USB connection, upload, and interactive display test.
 
@@ -88,6 +144,21 @@ def main():
     In USB mode, the terminal accepts slot numbers until the user enters q.
     Readback checks controller image data, not the settled optical wavefront.
     """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--interval', type=float,
+                        help='Seconds after each DLL return. Omit for manual readback.')
+    parser.add_argument('--count', type=int, help='Switches after initialization (default 20).')
+    parser.add_argument('--cross-thread', action='store_true', help='Open and upload on the main thread, select on another thread.')
+    args = parser.parse_args()
+    if args.interval is None and (args.count is not None or args.cross_thread):
+        parser.error('--count / --cross_thread requires --interval')
+    if args.count is not None and args.count < 1:
+        parser.error('--count must be positive')
+    if args.interval is not None:
+        if not math.isfinite(args.interval) or args.interval < 0:
+            parser.error('--interval must be finite and nonnegative')
+        if len(SETTINGS['slots']) != 2:
+            parser.error('Configure exactly two slots for the switching test')
     # Validate the slot-to-file mapping before connecting. Duplicate slot numbers
     # would cause a later upload to replace an earlier image in the same test.
     slots = SETTINGS['slots']
@@ -99,10 +170,11 @@ def main():
         raise ValueError('Check connected_devices and device_index')
     # Load the stdcall wrapper and retain its DLL search-path handle. Both vendor
     # DLLs must be in dll_directory (usb_scan/DLL by default).
-    library, search_path = load_library(BASE/SETTINGS['dll_directory'])
+    library, search_path = load_library(BASE / SETTINGS['dll_directory'])
     # Open_Dev fills this uint8 array with USB board IDs and returns a device
     # count. These IDs are unrelated to Windows display/screen indices.
-    ids = (U8*count)()
+    ids = (U8 * count)()
+    print('USB connection thread:', get_native_id())
     opened = library.Open_Dev(ids, count)
     rebooted = False
     try:
@@ -118,7 +190,7 @@ def main():
         serial = ct.create_string_buffer(11)
         check(library.Check_HeadSerial(board, serial, 11), 'Check_HeadSerial')
         print('Connected SLM:', serial.value.decode('ascii', errors='replace'))
-        
+
         # Pass a pointer so Mode_Check can write its output into this uint32.
         # Frame-memory slot control requires mode 1 (USB/Trigger).
         mode = U32()
@@ -137,7 +209,7 @@ def main():
             raise RuntimeError(f'Unexpected controller mode {mode.value}')
         # Read and validate all files before uploading any of them. Keeping the
         # contiguous arrays alive also keeps the pointers valid during each call.
-        images = {slot: read_image(BASE/path) for slot, path in zip(slots, SETTINGS['images'])}
+        images = {slot: read_image(BASE / path) for slot, path in zip(slots, SETTINGS['images'])}
         print('Uploading into slots:', slots)
         for slot, frame in images.items():
             # Arguments: board ID, byte pointer, number of bytes, width, height,
@@ -145,8 +217,23 @@ def main():
             check(library.Write_FMemArray(board, frame.ctypes.data_as(P8), frame.size,
                                           SHAPE[1], SHAPE[0], slot), 'Write_FMemArray')
             print(f'Loaded slot {slot}')
-        output = BASE/SETTINGS['readback_directory']
+        output = BASE / SETTINGS['readback_directory']
         output.mkdir(parents=True, exist_ok=True)
+        if args.interval is not None:
+            parameters = (library, board, slots, output, args.interval, args.count or 20)
+            if args.cross_thread:
+                stop = Event()
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    future = worker.submit(test_switching, *parameters, stop=stop)
+                    try:
+                        while not future.done():
+                            sleep(0.05)
+                        future.result()
+                    finally:
+                        stop.set()
+            else:
+                test_switching(*parameters)
+            return
         while True:
             choice = input(f'Select a slot {slots}, or q to quit: ').strip()
             if choice.lower() == 'q':
@@ -165,9 +252,9 @@ def main():
             # should match the original encoded bytes at every active pixel.
             actual = np.empty(SHAPE, dtype=np.uint8)
             check(library.Check_Disp_IMG(board, actual.size, SHAPE[1], SHAPE[0],
-                                        actual.ctypes.data_as(P8)), 'Check_Disp_IMG')
+                                         actual.ctypes.data_as(P8)), 'Check_Disp_IMG')
             # Repeated checks of the same slot replace its previous readback BMP.
-            Image.fromarray(actual).save(output/f'slot_{slot}_readback.bmp')
+            Image.fromarray(actual).save(output / f'slot_{slot}_readback.bmp')
             print(f'Displaying slot {slot}; exact byte readback match: {np.array_equal(actual, images[slot])}')
     finally:
         # Close a successfully opened connection even if upload/display fails.

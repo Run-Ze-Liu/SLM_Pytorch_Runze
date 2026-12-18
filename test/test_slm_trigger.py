@@ -80,7 +80,7 @@ def main():
     parser.add_argument('--port', type=int, default=5555)
     parser.add_argument('--indices', type=int, nargs=2, default=(0, 1), metavar=('A', 'B'))
     parser.add_argument('--count', type=int, default=20, help='Number of switches after selecting A')
-    parser.add_argument('--interval', type=float, default=0.2, help='Seconds between selections')
+    parser.add_argument('--interval', type=float, default=0.1, help='Seconds between selections')
     parser.add_argument('--timeout', type=float, default=15,
                         help='Socket timeout in seconds for connecting, sending, and waiting for a reply (default: 15)')
     parser.add_argument('--legacy', action='store_true', help='Use SELECT without server timing on older receivers')
