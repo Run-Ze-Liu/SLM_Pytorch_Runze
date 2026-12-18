@@ -3,11 +3,20 @@
 Requires matching 64-bit stdcall hpkSLMdaLV.dll and hpkSLMda.dll, plus the
 vendor runtime and USB driver. BMPs must already be LUT-encoded grayscale.
 Uploads overwrite the configured volatile frame-memory slots.
+Run with --interval 0.1 --count 100 for a local two-slot timing test.
+Add --cross-thread to run the switching loop on one separate thread.
 """
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import csv
 import ctypes as ct
+from datetime import datetime
+import math
 import os
 from pathlib import Path
-from time import sleep
+from statistics import median
+from threading import Event, get_native_id
+from time import perf_counter_ns, sleep
 
 import numpy as np
 from PIL import Image
@@ -76,6 +85,58 @@ def read_image(path):
     return np.ascontiguousarray(frame)
 
 
+def test_switching(library, board, slots, output, interval, count, *, stop=None):
+    """Time local USB selections. Step zero selects the initial image.
+
+    Sleep after each SDK return, as the TCP client does after each reply.
+    Keep the failed call and stop immediately if the SDK returns an error.
+    No image readback, console output or disk writes occur in the timed loop.
+    """
+    mode = 'cross_thread' if stop is not None else 'same_thread'
+    path = output / f"switching_{mode}_{datetime.now():%Y%m%d_%H%M%S_%f}.csv"
+    print(f'Selection thread: {get_native_id()} ({mode})')
+    select = library.Change_DispSlot
+    records = []
+    print(f'Initial slot {slots[0]}, then {count} switches, delay {interval:g} s')
+    print(f'Results: {path}', flush=True)
+    with path.open('x', newline='', encoding='utf-8') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(('step', 'slot', 'interval_s', 'start_ns', 'start_gap_ns',
+                         'idle_ns', 'dll_call_ns', 'sdk_status'))
+        origin = perf_counter_ns()
+        try:
+            for step in range(count + 1):
+                if step and interval:
+                    sleep(interval)
+                if stop is not None and stop.is_set():
+                    break
+                slot = slots[step % 2]
+                start = perf_counter_ns()
+                status = select(board, slot)
+                end = perf_counter_ns()
+                records.append((step, slot, interval, start - origin,
+                                start - previous_start if step else '',
+                                start - previous_end if step else '', end - start, status))
+                if status != 1:
+                    break
+                previous_start, previous_end = start, end
+        finally:
+            writer.writerows(records)
+
+    if not records:
+        return
+    successful = [row[6] / 1e6 for row in records[1:] if row[7] == 1]
+    print(f'Successful switches: {len(successful)}/{count} (excluding initialization)')
+    if successful:
+        print(f'DLL ms: min {min(successful):.3f}, median {median(successful):.3f}, '
+              f'max {max(successful):.3f}')
+    step, slot, _, _, gap, _, duration, status = records[-1]
+    if status != 1:
+        spacing = f', start gap {gap / 1e6:.3f} ms' if step else ''
+        raise SystemExit(f'Change_DispSlot failed at step {step}, slot {slot}, '
+                         f'SDK status {status}, DLL {duration / 1e6:.3f} ms{spacing}')
+
+
 def main():
     """Run the USB connection, upload, and interactive display test.
 
@@ -88,6 +149,22 @@ def main():
     In USB mode, the terminal accepts slot numbers until the user enters q.
     Readback checks controller image data, not the settled optical wavefront.
     """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--interval', type=float,
+                        help='Seconds after each DLL return. Omit for manual readback.')
+    parser.add_argument('--count', type=int, help='Switches after initialization (default 20).')
+    parser.add_argument('--cross-thread', action='store_true',
+                        help='Open and upload on the main thread, then select on a dedicated worker.')
+    args = parser.parse_args()
+    if args.interval is None and (args.count is not None or args.cross_thread):
+        parser.error('--count and --cross-thread require --interval')
+    if args.count is not None and args.count < 1:
+        parser.error('--count must be positive')
+    if args.interval is not None:
+        if not math.isfinite(args.interval) or args.interval < 0:
+            parser.error('--interval must be finite and nonnegative')
+        if len(SETTINGS['slots']) != 2:
+            parser.error('Configure exactly two slots for the switching test')
     # Validate the slot-to-file mapping before connecting. Duplicate slot numbers
     # would cause a later upload to replace an earlier image in the same test.
     slots = SETTINGS['slots']
@@ -103,6 +180,7 @@ def main():
     # Open_Dev fills this uint8 array with USB board IDs and returns a device
     # count. These IDs are unrelated to Windows display/screen indices.
     ids = (U8*count)()
+    print('USB connection thread:', get_native_id())
     opened = library.Open_Dev(ids, count)
     rebooted = False
     try:
@@ -147,6 +225,21 @@ def main():
             print(f'Loaded slot {slot}')
         output = BASE/SETTINGS['readback_directory']
         output.mkdir(parents=True, exist_ok=True)
+        if args.interval is not None:
+            parameters = (library, board, slots, output, args.interval, args.count or 20)
+            if args.cross_thread:
+                stop = Event()
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    future = worker.submit(test_switching, *parameters, stop=stop)
+                    try:
+                        while not future.done():
+                            sleep(0.05)
+                        future.result()
+                    finally:
+                        stop.set()
+            else:
+                test_switching(*parameters)
+            return
         while True:
             choice = input(f'Select a slot {slots}, or q to quit: ').strip()
             if choice.lower() == 'q':

@@ -2,7 +2,7 @@
 
 Protocol (ASCII, one command per line): NEXT, SELECT <zero-based index>, PING.
 Replies: OK <index> <slot> <DLL-call-nanoseconds>, PONG, or ERR <message>.
-SELECT_TIMED <index> appends receive-to-DLL and DLL-return-to-reply nanoseconds.
+Failed calls append |status:duration_ns pairs, even after recovery.
 The first NEXT after arming displays the first file. Acknowledgement means the
 SDK call completed; the liquid crystal may still be settling.
 """
@@ -92,7 +92,6 @@ class USBScan:
         self.current_index, self.next_index = None, 0
         self.armed, self.wrap = False, False
         self.trigger_count, self.command_ns = 0, 0
-        self._dll_start_ns = self._dll_end_ns = 0
         self.last_error = ''
 
     def connect(self, directory, count=1, index=0):
@@ -168,8 +167,8 @@ class USBScan:
             self.paths, self.slots = paths, tuple(range(start_slot, start_slot+len(paths)))
             self.last_error = ''
 
-    def select(self, index, *, triggered=False):
-        """Select preloaded bytes with one SDK call; return index, slot and call duration."""
+    def select(self, index, *, triggered=False, failures=None):
+        """Retry the same slot up to three times. Only success advances the sequence."""
         with self.lock:
             self._require(usb=True)
             if self.armed != triggered:
@@ -177,18 +176,22 @@ class USBScan:
             if type(index) is not int or not 0 <= index < len(self.slots):
                 raise ValueError('Sequence index is outside the uploaded file list')
             slot = self.slots[index]
-            start = perf_counter_ns()
-            status = self.dll.Change_DispSlot(self.board, slot)
-            end = perf_counter_ns()
-            _check(status, 'Change_DispSlot')
-            self._dll_start_ns, self._dll_end_ns = start, end
-            self.command_ns = end-start
+            self.last_error = ''
+            for attempt in range(4):
+                start = perf_counter_ns()
+                status = self.dll.Change_DispSlot(self.board, slot)
+                self.command_ns = perf_counter_ns() - start
+                if status == 1:
+                    break
+                if failures is not None:
+                    failures.append((status, self.command_ns))
+                if attempt == 3:
+                    _check(status, 'Change_DispSlot')
             self.current_index, self.next_index = index, index+1
             self.trigger_count += int(triggered)
-            self.last_error = ''
             return index, slot, self.command_ns
 
-    def advance(self, *, triggered=False):
+    def advance(self, *, triggered=False, failures=None):
         """Select the next file, optionally wrapping at the end of the uploaded sequence."""
         with self.lock:
             index = self.next_index
@@ -196,7 +199,7 @@ class USBScan:
                 index = 0
             if index >= len(self.slots):
                 raise RuntimeError('End of sequence; arm again to restart or enable Repeat')
-            return self.select(index, triggered=triggered)
+            return self.select(index, triggered=triggered, failures=failures)
 
     def arm(self, repeat=False):
         """Reset NEXT to the first uploaded file before starting the trigger listener."""
@@ -204,6 +207,7 @@ class USBScan:
             self._require(usb=True)
             if not self.slots or self.armed:
                 raise RuntimeError('Upload a sequence and stop any existing trigger listener first')
+            self.last_error = ''
             self.armed, self.wrap, self.next_index, self.trigger_count = True, bool(repeat), 0, 0
 
     def status(self):
@@ -240,7 +244,6 @@ class _TriggerHandler(socketserver.StreamRequestHandler):
         while not self.server.stopping.is_set():
             try:
                 command = self.rfile.readline(129)
-                received_ns = perf_counter_ns()
             except OSError:
                 return  # Stop or a client reset can interrupt a blocked read.
             if not command:
@@ -251,6 +254,7 @@ class _TriggerHandler(socketserver.StreamRequestHandler):
                 except OSError:
                     pass
                 return
+            failures = []
             try:
                 words = command.decode('ascii').strip().split()
                 if words == ['PING']:
@@ -263,21 +267,19 @@ class _TriggerHandler(socketserver.StreamRequestHandler):
                     if self.server.stopping.is_set():
                         return
                     if words == ['NEXT']:
-                        result = controller.advance(triggered=True)
+                        result = controller.advance(triggered=True, failures=failures)
                     elif len(words) == 2 and words[0] in ('SELECT', 'SELECT_TIMED'):
-                        result = controller.select(int(words[1]), triggered=True)
+                        result = controller.select(int(words[1]), triggered=True, failures=failures)
                     else:
                         raise ValueError('Expected NEXT, SELECT <index>, SELECT_TIMED <index>, or PING')
-                    dll_start_ns, dll_end_ns = controller._dll_start_ns, controller._dll_end_ns
                 response = f'OK {result[0]} {result[1]} {result[2]}'
-                if words[0] == 'SELECT_TIMED':
-                    reply_ns = perf_counter_ns()
-                    response += f' {dll_start_ns-received_ns} {reply_ns-dll_end_ns}'
-                response += '\n'
             except Exception as error:
                 with controller.lock:
                     controller.last_error = str(error)
-                response = 'ERR '+str(error).replace('\n', ' ')+'\n'
+                response = 'ERR '+str(error).replace('\n', ' ')
+            if failures:
+                response += '|' + ','.join(f'{status}:{ns}' for status, ns in failures)
+            response += '\n'
             try:
                 self.wfile.write(response.encode('ascii', errors='replace'))
             except OSError:

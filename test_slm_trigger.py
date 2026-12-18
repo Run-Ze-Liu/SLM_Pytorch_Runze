@@ -35,10 +35,11 @@ def run(args):
                 raise ValueError(f'Expected PONG from the USB Scan listener, got {reply!r}')
             print(f'Connected in {connected_ms:.3f} ms. PING RTT {ping_ns / 1e6:.3f} ms.', flush=True)
 
+            args.output.parent.mkdir(parents=True, exist_ok=True)
             with args.output.open('x', newline='', encoding='utf-8') as output:
                 writer = csv.writer(output)
                 writer.writerow(('step', 'command', 'index', 'slot', 'rtt_ns', 'dll_call_ns',
-                                 'receive_to_dll_ns', 'dll_to_reply_ns'))
+                                 'failed_calls_status_ns', 'error'))
                 writer.writerow(('', 'PING', '', '', ping_ns, '', '', ''))
                 output.flush()
                 print(f'Writing {args.output.resolve()}', flush=True)
@@ -47,24 +48,26 @@ def run(args):
                     if step:
                         sleep(args.interval)
                     index = args.indices[step % 2]
-                    selection = 'SELECT' if args.legacy else 'SELECT_TIMED'
-                    command = f'{selection} {index}'
+                    command = f'SELECT {index}'
                     reply, rtt_ns = exchange(conn, reader, command)
-                    fields = reply.split()
-                    if len(fields) != (4 if args.legacy else 6) or fields[0] != 'OK':
-                        raise ValueError(f'{command}: unexpected reply {reply!r}. '
-                                         'Update the receiver or use --legacy for basic timings.')
-                    returned_index, slot, dll_ns, *server_timings = map(int, fields[1:])
-                    if returned_index != index or min(slot, dll_ns, *server_timings) < 0:
+                    response, _, failures = reply.partition('|')
+                    if failures:
+                        print(f'{command} failed DLL calls (SDK status:ns): {failures}', flush=True)
+                    if response.startswith('ERR '):
+                        reason = response[4:]
+                        writer.writerow((step, command, index, '', rtt_ns, '', failures, reason))
+                        output.flush()
+                        raise RuntimeError(f'{command}: {reason}')
+                    fields = response.split()
+                    if len(fields) != 4 or fields[0] != 'OK':
+                        raise ValueError(f'{command}: unexpected reply {reply!r}')
+                    returned_index, slot, dll_ns = map(int, fields[1:])
+                    if returned_index != index or min(slot, dll_ns) < 0:
                         raise ValueError(f'{command}: invalid result {reply!r}')
-                    writer.writerow((step, command, index, slot, rtt_ns, dll_ns,
-                                     *(server_timings or ('', ''))))
+                    writer.writerow((step, command, index, slot, rtt_ns, dll_ns, failures, ''))
                     output.flush()
                     label = f'Switch {step}' if step else 'Initial selection'
                     details = f'RTT {rtt_ns / 1e6:.3f} ms, DLL {dll_ns / 1e6:.3f} ms'
-                    if server_timings:
-                        before_ns, after_ns = server_timings
-                        details += f', receive→DLL {before_ns / 1e6:.3f} ms, DLL→reply {after_ns / 1e6:.3f} ms'
                     print(f'{label}: index {index}, slot {slot}, {details}', flush=True)
                     if step:
                         rtts.append(rtt_ns / 1e6)
@@ -83,9 +86,9 @@ def main():
     parser.add_argument('--interval', type=float, default=0.2, help='Seconds between selections')
     parser.add_argument('--timeout', type=float, default=15,
                         help='Socket timeout in seconds for connecting, sending, and waiting for a reply (default: 15)')
-    parser.add_argument('--legacy', action='store_true', help='Use SELECT without server timing on older receivers')
+    parser.add_argument('--legacy', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--output', type=Path,
-                        default=Path(f'slm_trigger_{datetime.now():%Y%m%d_%H%M%S_%f}.csv'))
+                        default=Path('trigger') / f'slm_trigger_{datetime.now():%Y%m%d_%H%M%S_%f}.csv')
     args = parser.parse_args()
     if args.count < 1 or len(set(args.indices)) != 2 or min(args.indices) < 0:
         parser.error('Use a positive count and two distinct, nonnegative indices')
@@ -96,7 +99,7 @@ def main():
         run(args)
     except KeyboardInterrupt:
         parser.exit(130, 'Interrupted. Completed samples remain in the CSV if it was created.\n')
-    except (OSError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f'SLM trigger test failed: {error}\n')
 
 

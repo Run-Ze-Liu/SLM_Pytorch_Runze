@@ -138,6 +138,8 @@ class MainWindow(W.QMainWindow):
 
     def _guard(self, operation):
         """Show errors from input validation and synchronous device operations."""
+        if not self.runner.busy:
+            self.status.clear()
         try:
             operation()
         except Exception as error:
@@ -1049,6 +1051,7 @@ class MainWindow(W.QMainWindow):
         self.usb_status = W.QLabel('USB disconnected')
         self.usb_status.setWordWrap(True)
         self.usb_message = W.QLabel('')
+        self._usb_displayed_error = ''
         self.usb_message.setWordWrap(True)
         grid.addWidget(self.usb_status, 3, 0, 1, 6)
         grid.addWidget(self.usb_message, 4, 0, 1, 6)
@@ -1133,6 +1136,8 @@ class MainWindow(W.QMainWindow):
         """Run a potentially slow USB operation outside the GUI thread."""
         if self.usb_future is not None:
             raise RuntimeError('Wait for the current USB operation')
+        with self.usb_controller.lock:
+            self.usb_controller.last_error = ''
         self.usb_message.setText(message)
         self.usb_future = self.usb_executor.submit(operation)
         self._usb_update_buttons()
@@ -1183,6 +1188,8 @@ class MainWindow(W.QMainWindow):
     def _usb_stop(self):
         """Stop accepting triggers and close host connections."""
         self.usb_listener.stop()
+        with self.usb_controller.lock:
+            self.usb_controller.last_error = ''
         self.usb_message.setText('Trigger listener stopped')
         self._usb_update_buttons()
 
@@ -1253,6 +1260,9 @@ class MainWindow(W.QMainWindow):
             f'Triggers {state["triggers"]}; Last SDK call {state["command_ns"]/1e6:.3f} ms')
         if state['last_error']:
             self.usb_message.setText(state['last_error'])
+        elif self._usb_displayed_error and self.usb_message.text() == self._usb_displayed_error:
+            self.usb_message.clear()
+        self._usb_displayed_error = state['last_error']
         self._usb_update_buttons()
 
     def _usb_shutdown(self):

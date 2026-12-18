@@ -61,6 +61,12 @@ connection and serialized across connections. A failed/lost response must be
 resolved by the caller before retrying NEXT, since the slot may already have
 changed. SELECT can explicitly restore a known index.
 
+On SDK failure the receiver retries the same slot up to three times. A reply
+with failed attempts ends in `|status:ns,status:ns,...` before the newline.
+Split at `|` before parsing OK or ERR. OK reports the successful DLL call
+only. RTT includes all attempts. For example, `OK 1 1 910000|0:820000`
+means the first call failed with status 0 and the second succeeded.
+
 The trigger handler calls the SDK directly. Its path has no disk reads, image
 uploads, readback, sleeps, camera actions, or Qt event dispatch. GUI status is
 polled separately. Acknowledgement and displayed command duration cover the USB
