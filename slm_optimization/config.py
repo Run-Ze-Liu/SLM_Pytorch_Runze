@@ -43,9 +43,9 @@ class RunConfig:
     first_round: bool = True  # Used by the historical iteration-based optimizers.
     target_overlap: float = field(default=.001, kw_only=True)  # Stage 2 applies at or below this loss.
     stage2_overlap_weight: float = field(default=1., kw_only=True)
-    stage2_local_weight: float = field(default=500., kw_only=True)
-    stage2_amplitude_weight: float = field(default=200., kw_only=True)
-    stage2_phase_weight: float = field(default=10000., kw_only=True)
+    stage2_local_weight: float = field(default=5., kw_only=True)
+    stage2_amplitude_weight: float = field(default=2., kw_only=True)
+    stage2_phase_weight: float = field(default=10., kw_only=True)
     learning_rate: float = 0.002  # Adam learning rate.
     max_steps: int = 6000  # Requested upper bound on Adam updates.
     target_loss: float = 0.001  # Overlap stop threshold for the historical optimizers.

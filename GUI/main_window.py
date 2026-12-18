@@ -1181,8 +1181,7 @@ class MainWindow(W.QMainWindow):
 
     def _usb_arm(self):
         """Listen for ARTIQ host commands and reset the sequence index."""
-        # Focusing an editor before arming avoided intermittent SDK failures in hardware tests.
-        self.usb_port.setFocus()
+        self.usb_port.setFocus() # Focusing an editor before arming avoided the USB SDK failures
         self.usb_buttons['Arm triggers'].setFocus()
         address = self.usb_listener.start(self.usb_host.text().strip(), self.usb_port.value(), self.usb_repeat.isChecked())
         self.usb_message.setText(f'Listening on {address[0]}:{address[1]}. NEXT starts at index 0.')
