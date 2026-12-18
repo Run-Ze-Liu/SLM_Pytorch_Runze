@@ -40,7 +40,7 @@ The first command uses simulated camera and SLM devices. The second starts with 
 Optimization also has a command-line entry point:
 
 ```powershell
-& .\.venv\Scripts\python.exe start_SLM.py --preset tem00_11x11 --steps 3 --repeats 1 --device cpu --task-name smoke
+& .\.venv\Scripts\python.exe test/start_SLM.py --preset tem00_11x11 --steps 3 --repeats 1 --device cpu --task-name smoke
 ```
 
 The short run only checks execution; it is not a converged optical result. Use `--preset` with one of the JSON names in `presets/` or a full path to a custom preset. The installed commands are `slm-gui` and `slm-optimize`.

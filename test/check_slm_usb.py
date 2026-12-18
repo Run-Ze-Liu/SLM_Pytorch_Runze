@@ -22,10 +22,11 @@ import numpy as np
 from PIL import Image
 
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parents[1]
 SETTINGS = {
-    'dll_directory': 'usb_scan/DLL',  # Relative to this script; contains both vendor DLLs.
-    'images': ['path/to/image_A.bmp', 'path/to/image_B.bmp'],
+    'dll_directory': 'usb_scan/DLL',  # Relative to the repository root; contains both vendor DLLs.
+    'images': [r"C:\Users\TrappedIonRiceDell1\Documents\Python Scripts\results\usb_slm_test\slot_0_readback.bmp",
+               r"C:\Users\TrappedIonRiceDell1\Documents\Python Scripts\results\usb_slm_test\slot_1_readback.bmp"],
     'slots': [0, 1],  # These controller slots will be overwritten by the test.
     'connected_devices': 1,  # SDK requires the number of USB-connected controllers.
     'device_index': 0,       # Index in the returned USB board-ID list.

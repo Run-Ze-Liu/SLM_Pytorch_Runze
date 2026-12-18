@@ -30,6 +30,7 @@ slm-gui = "GUI.launch_gui:main"
 [tool.setuptools]
 packages = ["slm_optimization", "data_processing", "hardware_control", "GUI", "usb_scan"]
 py-modules = ["start_SLM"]
+package-dir = {"" = "test", slm_optimization = "slm_optimization", data_processing = "data_processing", hardware_control = "hardware_control", GUI = "GUI", usb_scan = "usb_scan"}
 
 [tool.setuptools.package-data]
 usb_scan = ["DLL/*.dll", "README.md"]

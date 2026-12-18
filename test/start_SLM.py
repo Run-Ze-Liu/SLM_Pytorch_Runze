@@ -1,5 +1,11 @@
 """Explicit entry point for the clean SLM workflow; importing this module does not start calculations."""
 import argparse
+from pathlib import Path
+import sys
+
+if __name__ == '__main__' and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from slm_optimization.config import load_preset
 from slm_optimization.workflow import run_batch
 
